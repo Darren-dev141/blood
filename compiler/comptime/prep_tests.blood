@@ -741,6 +741,7 @@ test "comptime_const_nondet_fault walks indirect callees, closures, edges, unbak
     let zero = pt_inst(.Const { dst: 0u32, value: .Scalar { scalar: .U64, bits: 0u64 } })
     let cpu_op = pt_inst(.CpuHas { dst: 0u32, mask: 0u32 })
     let push_op = pt_inst(.BufPushWithinCap { dst: 0u32, enum_hash: 0u32, place: compiler.BirPlace { root: 0u32, projections: [] }, elem: 0u32 })
+    let static_op = pt_inst(.StaticAddr { dst: 0, def_hash: 0 })
     let clean_f = pt_fn(0u32, [zero.clone()], [0u32], 0u32, 0u32)
     let call_1 = pt_inst(.Call { dst: 0u32, callee: 1u32, args: [] })
     let call_2 = pt_inst(.Call { dst: 0u32, callee: 2u32, args: [] })
@@ -751,6 +752,7 @@ test "comptime_const_nondet_fault walks indirect callees, closures, edges, unbak
         nondet_const_def(0u32, clean_f.clone()),
         nondet_const_def(1u32, pt_fn(1u32, [cpu_op.clone()], [0u32], 0u32, 0u32)),
         nondet_const_def(2u32, pt_fn(2u32, [push_op.clone()], [0u32], 0u32, 0u32)),
+        nondet_const_def(3, pt_fn(3, [static_op], [0], 0, 0)),
     ]
     assert comptime_const_nondet_fault(m_dir, []) is Option.None
     assert comptime_const_nondet_fault(compiler.empty_module(), [0u64]) is Option.None
@@ -758,6 +760,7 @@ test "comptime_const_nondet_fault walks indirect callees, closures, edges, unbak
     assert comptime_const_nondet_fault(m_dir, [0u64, 1u64]) is Option.Some((1u64, why)) && why.contains("CpuHas")
     assert comptime_const_nondet_fault(m_dir, [0u64, 2u64]) is Option.Some((1u64, why)) && why.contains("BufPushWithinCap")
     assert comptime_const_nondet_fault(m_dir, [1u64, 2u64]) is Option.Some((0u64, why)) && why.contains("CpuHas")
+    assert comptime_const_nondet_fault(m_dir, [0, 3]) is .Some((1, why)) && why.contains("StaticAddr") && why.contains("@static")
 
     // Indirect 2-hop call, MakeFn, MakeStackFn, wired, and call_muts edges.
     let m_edge = pt_mod(
