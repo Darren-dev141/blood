@@ -1149,8 +1149,11 @@ pub fn compile_comptime_lib(
     mod_ir.push("define i64 @blood_comptime_free_buf(i64 %ptr, i64 %cap, i64 %stride) {\nentry:\n  call fastcc i8 ${f_ir}(i64 %ptr, i64 %cap, i64 %stride)\n  ret i64 0\n}\n")
 
     let meta_ir = compiler.unit_library_metadata(triple, host, blames, false)
-    let hdr = "target triple = \"${triple}\"\n"
-    if meta_ir.starts_with(hdr) { mod_ir.push(meta_ir[hdr.len..meta_ir.len]) } else { mod_ir.push(meta_ir) }
+    let hdr = compiler.target_header(host, triple)
+    if !meta_ir.starts_with(hdr) {
+        fail LowerFault.Gap { def: 0, reason: "unexpected library metadata target header" }
+    }
+    mod_ir.push(meta_ir[hdr.len()..])
     mod_ir.push(el_quote_log_ir())
     mod_ir.push(el_abi_ir(abi))
 
