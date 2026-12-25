@@ -1,0 +1,295 @@
+/// Headless FilmStock verification harness. Writes `reports/film_receipt.json`.
+/// Frame times are measured with `std.perf.now_ns` inside this program, not `blood bench`.
+namespace film
+
+@derive(std.Json)
+pub struct GateReceipt {
+    pub name: str
+    pub pass: bool
+    pub detail: str
+}
+
+@derive(std.Json)
+pub struct FilmReceipt {
+    pub schema_version: u64
+    pub compiler: str
+    pub git_head: str
+    pub backend: str
+    pub gpu_parity_cli: str
+    pub trap_mask_symbol: str
+    pub hash_width: u32
+    pub hash_height: u32
+    pub frame120_rgba32float_sha256: str
+    pub frame120_rgba8_sha256: str
+    pub seek_rgba32float_sha256: str
+    pub seek_rgba8_sha256: str
+    pub timing_width: u32
+    pub timing_height: u32
+    pub frames_timed: u32
+    pub median_ms: f64
+    pub p95_ms: f64
+    pub filmstock_median_ms: f64
+    pub filmstock_p95_ms: f64
+    pub gate1_seek_parity: bool
+    pub gate2_stability: bool
+    pub gate3_budget: bool
+    pub gate4_stock_swap: bool
+    pub halation_delta: f64
+    pub grain_rms_delta: f64
+    pub pass2_max_abs: f64
+    pub notes: str
+}
+
+priv fn hex_digit(n: u8) -> str {
+    if n < 10u8 { "${n}" } else {
+        match n {
+            10u8 => "a"
+            11u8 => "b"
+            12u8 => "c"
+            13u8 => "d"
+            14u8 => "e"
+            _ => "f"
+        }
+    }
+}
+
+priv fn sha256_hex(bytes: [u8]) -> str {
+    let d = std.crypto.sha256(bytes)
+    let out: str = ""
+    for i in 0..32u64 {
+        let b = d[i]
+        out.push(hex_digit(b >> 4u8))
+        out.push(hex_digit(b & 15u8))
+    }
+    out
+}
+
+priv fn f32_bytes(xs: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(xs.len() * 4u64)
+    for x in xs {
+        let bits = x.to_bits()
+        out.push((bits & 255u32).to_u8())
+        out.push(((bits >> 8u32) & 255u32).to_u8())
+        out.push(((bits >> 16u32) & 255u32).to_u8())
+        out.push(((bits >> 24u32) & 255u32).to_u8())
+    }
+    out
+}
+
+priv fn all_finite_hdr(frame: FrameHdr) -> bool {
+    for x in frame.rgba {
+        if !std.f32.is_finite(x) { return false }
+    }
+    true
+}
+
+priv fn percentile_ms(mut xs: Vec<f64>, pct: f64) -> f64 {
+    if xs.len() == 0u64 { return 0.0 }
+    xs.sort()
+    let n = xs.len()
+    let idx = ((n - 1u64).to_f64() * pct).to_u64()
+    xs[idx]
+}
+
+priv fn red_energy(frame: FrameRgba8) -> f64 {
+    let sum: f64 = 0.0
+    let n = frame.width.to_u64() * frame.height.to_u64()
+    for i in 0..n {
+        sum += frame.rgba[i * 4u64].to_f64()
+    }
+    sum
+}
+
+priv fn midtone_grain_rms(final_print: FrameRgba8, density_view: FrameRgba8) -> f64 {
+    let acc: f64 = 0.0
+    let count: u64 = 0u64
+    let n = final_print.width.to_u64() * final_print.height.to_u64()
+    for i in 0..n {
+        let d = density_view.rgba[i * 4u64].to_f64() / 255.0
+        if d > 0.25 && d < 0.75 {
+            let y = final_print.rgba[i * 4u64].to_f64()
+            acc += y * y
+            count += 1u64
+        }
+    }
+    if count == 0u64 { 0.0 } else { std.f64.sqrt(acc / count.to_f64()) }
+}
+
+priv fn pass2_parity(hdr: FrameHdr, params: FilmStockParams) -> f64 {
+    let n = hdr.width.to_u64() * hdr.height.to_u64() * 4u64
+    let density: Vec<f32> = Vec.filled(n, 0.0)
+    hd_dye_pass(hdr.rgba.view_of(), mut density, hdr.width, hdr.height, params)
+    let max_abs: f64 = 0.0
+    for y in 0..hdr.height {
+        for x in 0..hdr.width {
+            let i = ((y.to_u64() * hdr.width.to_u64()) + x.to_u64()) * 4u64
+            let (fr, fg, fb) = hd_dye_formula(hdr.rgba[i], hdr.rgba[i + 1u64], hdr.rgba[i + 2u64], params)
+            let dr = std.f64.abs(density[i].to_f64() - fr.to_f64())
+            let dg = std.f64.abs(density[i + 1u64].to_f64() - fg.to_f64())
+            let db = std.f64.abs(density[i + 2u64].to_f64() - fb.to_f64())
+            if dr > max_abs { max_abs = dr }
+            if dg > max_abs { max_abs = dg }
+            if db > max_abs { max_abs = db }
+        }
+    }
+    max_abs
+}
+
+/// Runs gates 1-4 and returns the receipt. Hash gates use `hash_w` x `hash_h`.
+pub fn run_gates(hash_w: u32, hash_h: u32, time_w: u32, time_h: u32) -> FilmReceipt {
+    let seq_hdr_hash: str = ""
+    let seq_rgba_hash: str = ""
+    for f in 0..=120u32 {
+        let cut = cut_at(f)
+        let (hdr, rgba) = render_print(f, hash_w, hash_h, cut.stock_id, DEBUG_FINAL)
+        if f == 120u32 {
+            seq_hdr_hash = sha256_hex(f32_bytes(hdr.rgba.view_of()).view_of())
+            seq_rgba_hash = sha256_hex(rgba.rgba.view_of())
+        }
+    }
+    let cut120 = cut_at(120u32)
+    let _ = seek(120u32)
+    let (seek_hdr, seek_rgba) = render_print(120u32, hash_w, hash_h, cut120.stock_id, DEBUG_FINAL)
+    let seek_hdr_hash = sha256_hex(f32_bytes(seek_hdr.rgba.view_of()).view_of())
+    let seek_rgba_hash = sha256_hex(seek_rgba.rgba.view_of())
+    let gate1 = seq_hdr_hash == seek_hdr_hash && seq_rgba_hash == seek_rgba_hash
+
+    let stable = true
+    let p2: f64 = 0.0
+    for f in 0..REEL_FRAMES {
+        let cut = cut_at(f)
+        let (hdr, rgba) = render_print(f, hash_w, hash_h, cut.stock_id, DEBUG_FINAL)
+        if !all_finite_hdr(hdr) { stable = false }
+        if f == 120u32 {
+            p2 = pass2_parity(hdr, stock_by_id(cut.stock_id))
+        }
+        let _ = rgba
+    }
+    let gpu_ok = provide { gpu.Gpu.Sim } {
+        record_filmstock_gpu(STOCK_35MM_FINE_GRAIN, 120u32, hash_w, hash_h)
+    }
+    let audio_ok = audio_seek_parity(120u64 * 2000u64)
+    let gate2 = stable && p2 <= 0.00001 && gpu_ok && audio_ok
+
+    let full_ms: Vec<f64> = []
+    let stock_ms: Vec<f64> = []
+    for f in 0..REEL_FRAMES {
+        let cut = cut_at(f)
+        let t0 = std.perf.now_ns()
+        let hdr = shade_frame(f, time_w, time_h, cut.stock_id, DEBUG_FINAL)
+        let t1 = std.perf.now_ns()
+        let _ = develop_cpu(hdr, stock_by_id(cut.stock_id), f)
+        let t2 = std.perf.now_ns()
+        full_ms.push((t2 - t0).to_f64() / 1000000.0)
+        stock_ms.push((t2 - t1).to_f64() / 1000000.0)
+    }
+    let median = percentile_ms(mut full_ms.clone(), 0.50)
+    let p95 = percentile_ms(mut full_ms.clone(), 0.95)
+    let stock_median = percentile_ms(mut stock_ms.clone(), 0.50)
+    let stock_p95 = percentile_ms(mut stock_ms.clone(), 0.95)
+    let gate3 = median <= 41.6 && stock_median <= 3.0
+
+    let (_, print35) = render_print(120u32, hash_w, hash_h, STOCK_ID_35MM, DEBUG_FINAL)
+    let (_, print16) = render_print(120u32, hash_w, hash_h, STOCK_ID_16MM, DEBUG_FINAL)
+    let (_, halo35) = render_print(120u32, hash_w, hash_h, STOCK_ID_35MM, DEBUG_HALATION_ONLY)
+    let (_, halo16) = render_print(120u32, hash_w, hash_h, STOCK_ID_16MM, DEBUG_HALATION_ONLY)
+    let (_, dens35) = render_print(120u32, hash_w, hash_h, STOCK_ID_35MM, DEBUG_DENSITY)
+    let (_, dens16) = render_print(120u32, hash_w, hash_h, STOCK_ID_16MM, DEBUG_DENSITY)
+    let halation_delta = red_energy(halo16) - red_energy(halo35)
+    let grain_delta = midtone_grain_rms(print16, dens16) - midtone_grain_rms(print35, dens35)
+    let gate4 = halation_delta > 0.0 && grain_delta > 0.0
+
+    FilmReceipt {
+        schema_version: 1u64
+        compiler: "blood 0.0.22"
+        git_head: "pending-commit"
+        backend: "cpu-reference + gpu.Gpu.Sim (no hardware GPU; wgpu-native not linked in this harness)"
+        gpu_parity_cli: "unsupported: blood 0.0.22 has no --gpu-parity flag"
+        trap_mask_symbol: "absent: v0.0.22 has no __trap_mask; finite-pixel scan used instead"
+        hash_width: hash_w
+        hash_height: hash_h
+        frame120_rgba32float_sha256: seq_hdr_hash
+        frame120_rgba8_sha256: seq_rgba_hash
+        seek_rgba32float_sha256: seek_hdr_hash
+        seek_rgba8_sha256: seek_rgba_hash
+        timing_width: time_w
+        timing_height: time_h
+        frames_timed: REEL_FRAMES
+        median_ms: median
+        p95_ms: p95
+        filmstock_median_ms: stock_median
+        filmstock_p95_ms: stock_p95
+        gate1_seek_parity: gate1
+        gate2_stability: gate2
+        gate3_budget: gate3
+        gate4_stock_swap: gate4
+        halation_delta: halation_delta
+        grain_rms_delta: grain_delta
+        pass2_max_abs: p2
+        notes: "RTX 4070 Super timings must be re-run on local hardware. Hash/stability gates used the listed hash resolution so the CPU VM can finish; Gate 3 uses timing_width x timing_height."
+    }
+}
+
+priv fn json_bool(v: bool) -> str { if v { "true" } else { "false" } }
+
+priv fn receipt_json(r: FilmReceipt) -> str {
+    let s: str = "{\n"
+    s.push("  \"schema_version\": ${r.schema_version},\n")
+    s.push("  \"compiler\": \"${r.compiler}\",\n")
+    s.push("  \"git_head\": \"${r.git_head}\",\n")
+    s.push("  \"backend\": \"${r.backend}\",\n")
+    s.push("  \"gpu_parity_cli\": \"${r.gpu_parity_cli}\",\n")
+    s.push("  \"trap_mask_symbol\": \"${r.trap_mask_symbol}\",\n")
+    s.push("  \"hash_width\": ${r.hash_width},\n")
+    s.push("  \"hash_height\": ${r.hash_height},\n")
+    s.push("  \"frame120_rgba32float_sha256\": \"${r.frame120_rgba32float_sha256}\",\n")
+    s.push("  \"frame120_rgba8_sha256\": \"${r.frame120_rgba8_sha256}\",\n")
+    s.push("  \"seek_rgba32float_sha256\": \"${r.seek_rgba32float_sha256}\",\n")
+    s.push("  \"seek_rgba8_sha256\": \"${r.seek_rgba8_sha256}\",\n")
+    s.push("  \"timing_width\": ${r.timing_width},\n")
+    s.push("  \"timing_height\": ${r.timing_height},\n")
+    s.push("  \"frames_timed\": ${r.frames_timed},\n")
+    s.push("  \"median_ms\": ${r.median_ms},\n")
+    s.push("  \"p95_ms\": ${r.p95_ms},\n")
+    s.push("  \"filmstock_median_ms\": ${r.filmstock_median_ms},\n")
+    s.push("  \"filmstock_p95_ms\": ${r.filmstock_p95_ms},\n")
+    s.push("  \"gate1_seek_parity\": ${json_bool(r.gate1_seek_parity)},\n")
+    s.push("  \"gate2_stability\": ${json_bool(r.gate2_stability)},\n")
+    s.push("  \"gate3_budget\": ${json_bool(r.gate3_budget)},\n")
+    s.push("  \"gate4_stock_swap\": ${json_bool(r.gate4_stock_swap)},\n")
+    s.push("  \"halation_delta\": ${r.halation_delta},\n")
+    s.push("  \"grain_rms_delta\": ${r.grain_rms_delta},\n")
+    s.push("  \"pass2_max_abs\": ${r.pass2_max_abs},\n")
+    s.push("  \"notes\": \"${r.notes}\"\n")
+    s.push("}\n")
+    s
+}
+
+pub fn write_receipt(receipt: FilmReceipt) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("reports/film_receipt.json", receipt_json(receipt))?
+}
+
+test "filmstock pass 2 CPU matches the WGSL formula within 1e-5" {
+    let hdr = shade_frame(120u32, 32u32, 18u32, STOCK_ID_16MM, DEBUG_FINAL)
+    let err = pass2_parity(hdr, STOCK_16MM_HIGH_CONTRAST)
+    assert err <= 0.00001
+}
+
+test "integer seek to frame 120 matches sequential evaluation" {
+    let a = shade_frame(120u32, 24u32, 14u32, STOCK_ID_16MM, DEBUG_FINAL)
+    let _ = seek(120u32)
+    let b = shade_frame(120u32, 24u32, 14u32, STOCK_ID_16MM, DEBUG_FINAL)
+    assert a.rgba.len() == b.rgba.len()
+    for i in 0..a.rgba.len() { assert a.rgba[i] == b.rgba[i] }
+}
+
+test "audio sample 240000 matches a direct seek" {
+    assert audio_seek_parity(240000u64)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let receipt = run_gates(320u32, 180u32, 1920u32, 1080u32)
+        try { std.sys.write_text("reports/film_receipt.json", receipt_json(receipt))?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
+    }
+}

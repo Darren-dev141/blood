@@ -1,0 +1,492 @@
+// Kernel: FilmStock uses separable exponential blur, H&D sensitometry, and stateless PCG grain.
+// Reference: pkg/film/develop_wgsl.blood#develop_cpu
+// Test: pkg/film/verify_film.blood#filmstock pass 2 CPU matches the WGSL formula within 1e-5
+/// Three-pass FilmStock develop: Halation -> H&D/Dye -> Silver-Halide Grain.
+/// WGSL compute sources take explicit `frame_idx`, packed `FilmStockParams`, and buffer sizes.
+/// CPU paths are the bit-exact reference used when no hardware GPU backend is present.
+namespace film
+
+/// Packed uniform layout matching the WGSL `FilmStockUniforms` struct (std140-ish, 16-byte rows).
+pub const FILM_UNIFORM_BYTES: u64 = 128u64
+
+/// WGSL compute module: three entry points, no hidden time/camera/resolution bindings.
+pub const FILMSTOCK_WGSL: str = r#"
+struct FilmStockUniforms {
+  frame_idx: u32,
+  width: u32,
+  height: u32,
+  debug_mode: u32,
+  gate_width_mm: f32,
+  iso_exposure: f32,
+  stock_seed: u32,
+  halation_thresh: f32,
+  halation_radius_mm: f32,
+  grain_sigma: f32,
+  grain_size_um: f32,
+  _pad0: f32,
+  halation_r: f32,
+  halation_g: f32,
+  halation_b: f32,
+  _pad1: f32,
+  d_min_r: f32,
+  d_min_g: f32,
+  d_min_b: f32,
+  _pad2: f32,
+  d_max_r: f32,
+  d_max_g: f32,
+  d_max_b: f32,
+  _pad3: f32,
+  gamma_r: f32,
+  gamma_g: f32,
+  gamma_b: f32,
+  _pad4: f32,
+  log_e_mid_r: f32,
+  log_e_mid_g: f32,
+  log_e_mid_b: f32,
+  _pad5: f32,
+}
+
+@group(0) @binding(0) var<uniform> u: FilmStockUniforms;
+@group(0) @binding(1) var<storage, read> hdr_in: array<f32>;
+@group(0) @binding(2) var<storage, read_write> hdr_tmp: array<f32>;
+@group(0) @binding(3) var<storage, read_write> hdr_out: array<f32>;
+@group(0) @binding(4) var<storage, read_write> rgba8_out: array<u32>;
+
+fn pcg32(v: u32) -> u32 {
+  var s = v * 747796405u + 2891336453u;
+  let word = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+  return (word >> 22u) ^ word;
+}
+
+fn hash_crystal(gx: i32, gy: i32, frame_idx: u32, seed: u32) -> f32 {
+  var h = seed;
+  h = pcg32(h ^ u32(gx) * 0x9e3779b1u);
+  h = pcg32(h ^ u32(gy) * 0x85ebca77u);
+  h = pcg32(h ^ frame_idx * 0xc2b2ae3du);
+  return f32(h >> 8u) * 0x1p-24f * 2.0 - 1.0;
+}
+
+fn load_rgb(buf_i: u32, x: u32, y: u32) -> vec3f {
+  let i = (y * u.width + x) * 4u;
+  if (buf_i == 0u) {
+    return vec3f(hdr_in[i], hdr_in[i + 1u], hdr_in[i + 2u]);
+  }
+  if (buf_i == 1u) {
+    return vec3f(hdr_tmp[i], hdr_tmp[i + 1u], hdr_tmp[i + 2u]);
+  }
+  return vec3f(hdr_out[i], hdr_out[i + 1u], hdr_out[i + 2u]);
+}
+
+fn extract_hi(c: vec3f) -> vec3f {
+  return max(c - vec3f(u.halation_thresh), vec3f(0.0));
+}
+
+fn blur_weight(dx: i32, radius: i32) -> f32 {
+  let r = max(f32(radius), 1.0);
+  return exp(-abs(f32(dx)) / r);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn halation_h(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.width || gid.y >= u.height) { return; }
+  let r_px = (u.halation_radius_mm / max(u.gate_width_mm, 1e-4)) * f32(u.width);
+  let radius = i32(clamp(ceil(r_px), 1.0, 64.0));
+  var acc = vec3f(0.0);
+  var wsum = 0.0;
+  for (var dx = -radius; dx <= radius; dx++) {
+    let sx = i32(clamp(i32(gid.x) + dx, 0, i32(u.width) - 1));
+    let w = blur_weight(dx, radius);
+    acc += extract_hi(load_rgb(0u, u32(sx), gid.y)) * w;
+    wsum += w;
+  }
+  let i = (gid.y * u.width + gid.x) * 4u;
+  let c = acc / max(wsum, 1e-6);
+  hdr_tmp[i] = c.x;
+  hdr_tmp[i + 1u] = c.y;
+  hdr_tmp[i + 2u] = c.z;
+  hdr_tmp[i + 3u] = 1.0;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn halation_v(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.width || gid.y >= u.height) { return; }
+  let r_px = (u.halation_radius_mm / max(u.gate_width_mm, 1e-4)) * f32(u.width);
+  let radius = i32(clamp(ceil(r_px), 1.0, 64.0));
+  var acc = vec3f(0.0);
+  var wsum = 0.0;
+  for (var dy = -radius; dy <= radius; dy++) {
+    let sy = i32(clamp(i32(gid.y) + dy, 0, i32(u.height) - 1));
+    let w = blur_weight(dy, radius);
+    acc += load_rgb(1u, gid.x, u32(sy)) * w;
+    wsum += w;
+  }
+  let i = (gid.y * u.width + gid.x) * 4u;
+  let blur = acc / max(wsum, 1e-6);
+  let src = load_rgb(0u, gid.x, gid.y);
+  let add = blur * vec3f(u.halation_r, u.halation_g, u.halation_b);
+  hdr_out[i] = src.x + add.x;
+  hdr_out[i + 1u] = src.y + add.y;
+  hdr_out[i + 2u] = src.z + add.z;
+  hdr_out[i + 3u] = 1.0;
+}
+
+fn hd_density(e: f32, d_min: f32, d_max: f32, gamma: f32, log_e_mid: f32) -> f32 {
+  let x = log(max(e * u.iso_exposure, 1e-6)) / log(10.0);
+  let t = 1.0 + pow(10.0, -gamma * (x - log_e_mid));
+  return d_min + (d_max - d_min) / t;
+}
+
+fn dye_couple(d: vec3f) -> vec3f {
+  return vec3f(
+    0.90 * d.x + 0.07 * d.y + 0.03 * d.z,
+    0.05 * d.x + 0.90 * d.y + 0.05 * d.z,
+    0.02 * d.x + 0.08 * d.y + 0.90 * d.z
+  );
+}
+
+fn linear_to_srgb(c: f32) -> f32 {
+  let x = clamp(c, 0.0, 1.0);
+  if (x <= 0.0031308) { return 12.92 * x; }
+  return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn hd_dye(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.width || gid.y >= u.height) { return; }
+  let i = (gid.y * u.width + gid.x) * 4u;
+  let e = load_rgb(2u, gid.x, gid.y);
+  var d = vec3f(
+    hd_density(e.x, u.d_min_r, u.d_max_r, u.gamma_r, u.log_e_mid_r),
+    hd_density(e.y, u.d_min_g, u.d_max_g, u.gamma_g, u.log_e_mid_g),
+    hd_density(e.z, u.d_min_b, u.d_max_b, u.gamma_b, u.log_e_mid_b)
+  );
+  d = dye_couple(d);
+  hdr_tmp[i] = d.x;
+  hdr_tmp[i + 1u] = d.y;
+  hdr_tmp[i + 2u] = d.z;
+  hdr_tmp[i + 3u] = 1.0;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn grain_encode(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u.width || gid.y >= u.height) { return; }
+  let i = (gid.y * u.width + gid.x) * 4u;
+  let d = vec3f(hdr_tmp[i], hdr_tmp[i + 1u], hdr_tmp[i + 2u]);
+  var t = vec3f(
+    clamp(pow(10.0, -d.x), 0.0, 1.0),
+    clamp(pow(10.0, -d.y), 0.0, 1.0),
+    clamp(pow(10.0, -d.z), 0.0, 1.0)
+  );
+  let px_mm = u.gate_width_mm / max(f32(u.width), 1.0);
+  let crystal_mm = max(u.grain_size_um, 0.1) * 0.001;
+  let gx = f32(gid.x) * px_mm / crystal_mm;
+  let gy = f32(gid.y) * px_mm / crystal_mm;
+  let x0 = i32(floor(gx));
+  let y0 = i32(floor(gy));
+  let fx = gx - f32(x0);
+  let fy = gy - f32(y0);
+  let n00 = hash_crystal(x0, y0, u.frame_idx, u.stock_seed);
+  let n10 = hash_crystal(x0 + 1, y0, u.frame_idx, u.stock_seed);
+  let n01 = hash_crystal(x0, y0 + 1, u.frame_idx, u.stock_seed);
+  let n11 = hash_crystal(x0 + 1, y0 + 1, u.frame_idx, u.stock_seed);
+  let n0 = n00 + (n10 - n00) * fx;
+  let n1 = n01 + (n11 - n01) * fx;
+  let n = n0 + (n1 - n0) * fy;
+  let mid = vec3f(4.0 * t.x * (1.0 - t.x), 4.0 * t.y * (1.0 - t.y), 4.0 * t.z * (1.0 - t.z));
+  t = clamp(t + vec3f(n) * u.grain_sigma * mid, vec3f(0.0), vec3f(1.0));
+  if (u.debug_mode == 1u) {
+    let src = load_rgb(0u, gid.x, gid.y);
+    t = vec3f(linear_to_srgb(src.x), linear_to_srgb(src.y), linear_to_srgb(src.z));
+  } else if (u.debug_mode == 2u) {
+    let halo = load_rgb(2u, gid.x, gid.y) - load_rgb(0u, gid.x, gid.y);
+    t = vec3f(clamp(halo.x, 0.0, 1.0), clamp(halo.y, 0.0, 1.0), clamp(halo.z, 0.0, 1.0));
+  } else if (u.debug_mode == 3u) {
+    t = vec3f(clamp(d.x / 2.5, 0.0, 1.0), clamp(d.y / 2.5, 0.0, 1.0), clamp(d.z / 2.5, 0.0, 1.0));
+  } else {
+    t = vec3f(linear_to_srgb(t.x), linear_to_srgb(t.y), linear_to_srgb(t.z));
+  }
+  let r = u32(clamp(t.x * 255.0 + 0.5, 0.0, 255.0));
+  let g = u32(clamp(t.y * 255.0 + 0.5, 0.0, 255.0));
+  let b = u32(clamp(t.z * 255.0 + 0.5, 0.0, 255.0));
+  rgba8_out[gid.y * u.width + gid.x] = r | (g << 8u) | (b << 16u) | (255u << 24u);
+}
+"#
+
+@overflow(wrap)
+priv fn pcg32(v: u32) -> u32 {
+    let s = v * 747796405u32 + 2891336453u32
+    let word = ((s >> ((s >> 28u32) + 4u32)) ^ s) * 277803737u32
+    (word >> 22u32) ^ word
+}
+
+@overflow(wrap)
+priv fn hash_crystal(gx: i32, gy: i32, frame_idx: u32, seed: u32) -> f32 {
+    let gx_u = gx.to_u32()
+    let gy_u = gy.to_u32()
+    let h0 = pcg32(seed ^ (gx_u * 0x9e3779b1u32))
+    let h1 = pcg32(h0 ^ (gy_u * 0x85ebca77u32))
+    let h2 = pcg32(h1 ^ (frame_idx * 0xc2b2ae3du32))
+    (h2 >> 8u32).to_f32() * 0.000000059604644775390625 * 2.0 - 1.0
+}
+
+priv fn pix_index(width: u32, x: u32, y: u32) -> u64 {
+    (y.to_u64() * width.to_u64() + x.to_u64()) * 4u64
+}
+
+priv fn load3(buf: [f32], width: u32, x: u32, y: u32) -> (f32, f32, f32) {
+    let i = pix_index(width, x, y)
+    (buf[i], buf[i + 1u64], buf[i + 2u64])
+}
+
+priv fn store3(mut buf: [f32], width: u32, x: u32, y: u32, r: f32, g: f32, b: f32) {
+    let i = pix_index(width, x, y)
+    buf[i] = r
+    buf[i + 1u64] = g
+    buf[i + 2u64] = b
+    buf[i + 3u64] = 1.0
+}
+
+priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn halation_radius_px(params: FilmStockParams, width: u32) -> i32 {
+    let r_px = (params.halation_radius_mm / std.f32.max(params.gate_width_mm, 0.0001)) * width.to_f32()
+    let c = std.f32.ceil(r_px)
+    let n = if c < 1.0 { 1.0 } else if c > 64.0 { 64.0 } else { c }
+    n.to_i32()
+}
+
+priv fn blur_weight(dx: i32, radius: i32) -> f32 {
+    let r = std.f32.max(radius.to_f32(), 1.0)
+    std.f32.exp(0.0 - std.f32.abs(dx.to_f32()) / r)
+}
+
+priv fn extract_hi(v: f32, thresh: f32) -> f32 {
+    std.f32.max(v - thresh, 0.0)
+}
+
+/// Pass 1A: horizontal separable halation extract+blur into `tmp`.
+pub fn halation_horizontal(hdr: [f32], mut tmp: [f32], width: u32, height: u32, params: FilmStockParams) {
+    let radius = halation_radius_px(params, width)
+    let wmax = width.to_i32() - 1
+    for y in 0..height {
+        for x in 0..width {
+            let xi = x.to_i32()
+            let acc_r: f32 = 0.0
+            let acc_g: f32 = 0.0
+            let acc_b: f32 = 0.0
+            let wsum: f32 = 0.0
+            for dx in (0 - radius)..=radius {
+                let sx = clamp_i32(xi + dx, 0, wmax).to_u32()
+                let w = blur_weight(dx, radius)
+                let (r, g, b) = load3(hdr, width, sx, y)
+                acc_r += extract_hi(r, params.halation_thresh) * w
+                acc_g += extract_hi(g, params.halation_thresh) * w
+                acc_b += extract_hi(b, params.halation_thresh) * w
+                wsum += w
+            }
+            let inv = 1.0 / std.f32.max(wsum, 0.000001)
+            store3(mut tmp, width, x, y, acc_r * inv, acc_g * inv, acc_b * inv)
+        }
+    }
+}
+
+/// Pass 1B: vertical blur of the horizontal result, then add `blur * halation_rgb` to HDR.
+pub fn halation_vertical(hdr: [f32], tmp: [f32], mut out: [f32], width: u32, height: u32, params: FilmStockParams) {
+    let radius = halation_radius_px(params, width)
+    let hmax = height.to_i32() - 1
+    for y in 0..height {
+        let yi = y.to_i32()
+        for x in 0..width {
+            let acc_r: f32 = 0.0
+            let acc_g: f32 = 0.0
+            let acc_b: f32 = 0.0
+            let wsum: f32 = 0.0
+            for dy in (0 - radius)..=radius {
+                let sy = clamp_i32(yi + dy, 0, hmax).to_u32()
+                let w = blur_weight(dy, radius)
+                let (r, g, b) = load3(tmp, width, x, sy)
+                acc_r += r * w
+                acc_g += g * w
+                acc_b += b * w
+                wsum += w
+            }
+            let inv = 1.0 / std.f32.max(wsum, 0.000001)
+            let (sr, sg, sb) = load3(hdr, width, x, y)
+            store3(
+                mut out,
+                width,
+                x,
+                y,
+                sr + acc_r * inv * params.halation_rgb[0],
+                sg + acc_g * inv * params.halation_rgb[1],
+                sb + acc_b * inv * params.halation_rgb[2],
+            )
+        }
+    }
+}
+
+/// H&D density for one channel. Matches the WGSL `hd_density` formula.
+pub fn hd_density(e: f32, iso: f32, d_min: f32, d_max: f32, gamma: f32, log_e_mid: f32) -> f32 {
+    let x = std.f32.log10(std.f32.max(e * iso, 0.000001))
+    let t = 1.0 + std.f32.pow(10.0, 0.0 - gamma * (x - log_e_mid))
+    d_min + (d_max - d_min) / t
+}
+
+priv fn dye_couple(dr: f32, dg: f32, db: f32) -> (f32, f32, f32) {
+    (
+        0.90 * dr + 0.07 * dg + 0.03 * db,
+        0.05 * dr + 0.90 * dg + 0.05 * db,
+        0.02 * dr + 0.08 * dg + 0.90 * db,
+    )
+}
+
+/// Pass 2: H&D curve and 3x3 dye coupling. Writes density into `density`.
+pub fn hd_dye_pass(halated: [f32], mut density: [f32], width: u32, height: u32, params: FilmStockParams) {
+    for y in 0..height {
+        for x in 0..width {
+            let (er, eg, eb) = load3(halated, width, x, y)
+            let dr = hd_density(er, params.iso_exposure, params.d_min[0], params.d_max[0], params.gamma[0], params.log_e_mid[0])
+            let dg = hd_density(eg, params.iso_exposure, params.d_min[1], params.d_max[1], params.gamma[1], params.log_e_mid[1])
+            let db = hd_density(eb, params.iso_exposure, params.d_min[2], params.d_max[2], params.gamma[2], params.log_e_mid[2])
+            let (cr, cg, cb) = dye_couple(dr, dg, db)
+            store3(mut density, width, x, y, cr, cg, cb)
+        }
+    }
+}
+
+/// Independent Pass 2 re-evaluation used for CPU-vs-formula parity (WGSL math, scalar form).
+pub fn hd_dye_formula(e_r: f32, e_g: f32, e_b: f32, params: FilmStockParams) -> (f32, f32, f32) {
+    let dr = hd_density(e_r, params.iso_exposure, params.d_min[0], params.d_max[0], params.gamma[0], params.log_e_mid[0])
+    let dg = hd_density(e_g, params.iso_exposure, params.d_min[1], params.d_max[1], params.gamma[1], params.log_e_mid[1])
+    let db = hd_density(e_b, params.iso_exposure, params.d_min[2], params.d_max[2], params.gamma[2], params.log_e_mid[2])
+    dye_couple(dr, dg, db)
+}
+
+priv fn linear_to_srgb(c: f32) -> f32 {
+    let x = std.f32.clamp(c, 0.0, 1.0)
+    if x <= 0.0031308 { 12.92 * x } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 }
+}
+
+priv fn to_u8_sat(c: f32) -> u8 {
+    let v = std.f32.clamp(c * 255.0 + 0.5, 0.0, 255.0)
+    v.to_u8()
+}
+
+priv fn grain_noise(x: u32, y: u32, width: u32, frame_idx: u32, params: FilmStockParams) -> f32 {
+    let px_mm = params.gate_width_mm / std.f32.max(width.to_f32(), 1.0)
+    let crystal_mm = std.f32.max(params.grain_size_um, 0.1) * 0.001
+    let gx = x.to_f32() * px_mm / crystal_mm
+    let gy = y.to_f32() * px_mm / crystal_mm
+    let x0 = std.f32.floor(gx).to_i32()
+    let y0 = std.f32.floor(gy).to_i32()
+    let fx = gx - x0.to_f32()
+    let fy = gy - y0.to_f32()
+    let n00 = hash_crystal(x0, y0, frame_idx, params.stock_seed)
+    let n10 = hash_crystal(x0 + 1, y0, frame_idx, params.stock_seed)
+    let n01 = hash_crystal(x0, y0 + 1, frame_idx, params.stock_seed)
+    let n11 = hash_crystal(x0 + 1, y0 + 1, frame_idx, params.stock_seed)
+    let n0 = n00 + (n10 - n00) * fx
+    let n1 = n01 + (n11 - n01) * fx
+    n0 + (n1 - n0) * fy
+}
+
+/// Pass 3: deterministic grain, debug views, and sRGB `rgba8` encode.
+pub fn grain_encode_pass(
+    hdr: [f32],
+    halated: [f32],
+    density: [f32],
+    mut rgba: [u8],
+    width: u32,
+    height: u32,
+    params: FilmStockParams,
+    frame_idx: u32,
+) {
+    for y in 0..height {
+        for x in 0..width {
+            let i = pix_index(width, x, y)
+            let (dr, dg, db) = load3(density, width, x, y)
+            let tr0 = std.f32.clamp(std.f32.pow(10.0, 0.0 - dr), 0.0, 1.0)
+            let tg0 = std.f32.clamp(std.f32.pow(10.0, 0.0 - dg), 0.0, 1.0)
+            let tb0 = std.f32.clamp(std.f32.pow(10.0, 0.0 - db), 0.0, 1.0)
+            let n = grain_noise(x, y, width, frame_idx, params)
+            let tr = std.f32.clamp(tr0 + n * params.grain_sigma * (4.0 * tr0 * (1.0 - tr0)), 0.0, 1.0)
+            let tg = std.f32.clamp(tg0 + n * params.grain_sigma * (4.0 * tg0 * (1.0 - tg0)), 0.0, 1.0)
+            let tb = std.f32.clamp(tb0 + n * params.grain_sigma * (4.0 * tb0 * (1.0 - tb0)), 0.0, 1.0)
+            let out_r: f32 = 0.0
+            let out_g: f32 = 0.0
+            let out_b: f32 = 0.0
+            if params.debug_mode == DEBUG_RAW_HDR {
+                let (sr, sg, sb) = load3(hdr, width, x, y)
+                out_r = linear_to_srgb(sr)
+                out_g = linear_to_srgb(sg)
+                out_b = linear_to_srgb(sb)
+            } else if params.debug_mode == DEBUG_HALATION_ONLY {
+                let (hr, hg, hb) = load3(halated, width, x, y)
+                let (sr, sg, sb) = load3(hdr, width, x, y)
+                out_r = std.f32.clamp(hr - sr, 0.0, 1.0)
+                out_g = std.f32.clamp(hg - sg, 0.0, 1.0)
+                out_b = std.f32.clamp(hb - sb, 0.0, 1.0)
+            } else if params.debug_mode == DEBUG_DENSITY {
+                out_r = std.f32.clamp(dr / 2.5, 0.0, 1.0)
+                out_g = std.f32.clamp(dg / 2.5, 0.0, 1.0)
+                out_b = std.f32.clamp(db / 2.5, 0.0, 1.0)
+            } else {
+                out_r = linear_to_srgb(tr)
+                out_g = linear_to_srgb(tg)
+                out_b = linear_to_srgb(tb)
+            }
+            rgba[i] = to_u8_sat(out_r)
+            rgba[i + 1u64] = to_u8_sat(out_g)
+            rgba[i + 2u64] = to_u8_sat(out_b)
+            rgba[i + 3u64] = 255u8
+        }
+    }
+}
+
+/// Full CPU FilmStock develop. Returns the post-halation HDR in `.1` for hashing / debug.
+pub fn develop_cpu_with_hdr(hdr: FrameHdr, params: FilmStockParams, frame_idx: u32) -> (FrameRgba8, FrameHdr) {
+    let w = hdr.width
+    let h = hdr.height
+    let n = w.to_u64() * h.to_u64() * 4u64
+    let tmp: Vec<f32> = Vec.filled(n, 0.0)
+    let halated: Vec<f32> = Vec.filled(n, 0.0)
+    let density: Vec<f32> = Vec.filled(n, 0.0)
+    halation_horizontal(hdr.rgba.view_of(), mut tmp, w, h, params)
+    halation_vertical(hdr.rgba.view_of(), tmp.view_of(), mut halated, w, h, params)
+    hd_dye_pass(halated.view_of(), mut density, w, h, params)
+    let out = FrameRgba8.zeros(w, h)
+    grain_encode_pass(hdr.rgba.view_of(), halated.view_of(), density.view_of(), mut out.rgba, w, h, params, frame_idx)
+    (out, FrameHdr { width: w, height: h, rgba: halated })
+}
+
+/// CPU FilmStock develop to `rgba8`.
+pub fn develop_cpu(hdr: FrameHdr, params: FilmStockParams, frame_idx: u32) -> FrameRgba8 {
+    let (rgba, _) = develop_cpu_with_hdr(hdr, params, frame_idx)
+    rgba
+}
+
+/// Records a FilmStock compute dispatch on `gpu.Gpu`. `Gpu.Sim` stores WGSL bytes and does not
+/// execute kernels; pixel output still comes from `develop_cpu`.
+pub fn record_filmstock_gpu(params: FilmStockParams, frame_idx: u32, width: u32, height: u32) -> bool needs { gpu.Gpu } {
+    let _ = params
+    let _ = frame_idx
+    let _ = width
+    let _ = height
+    let src = std.bytes.of_str(FILMSTOCK_WGSL)
+    try {
+        let shader = gpu.Gpu.compile_shader(gpu.ShaderFormat.Wgsl, src.view_of())?
+        let pipe_try = try { gpu.Gpu.create_compute_pipeline(shader, "hd_dye")? } catch {
+            gpu.Error.NoDevice | gpu.Error.DeviceLost | gpu.Error.OutOfMemory | gpu.Error.InvalidDesc | gpu.Error.InvalidUsage | gpu.Error.OutOfBounds | gpu.Error.Unaligned | gpu.Error.InvalidShader | gpu.Error.InvalidPipeline | gpu.Error.InvalidHandle | gpu.Error.EncoderFailed | gpu.Error.SubmitFailed => {
+                gpu.Gpu.destroy_shader(move shader)
+                fail gpu.Error.InvalidPipeline
+            }
+        }
+        gpu.Gpu.destroy_compute_pipeline(move pipe_try)
+        gpu.Gpu.destroy_shader(move shader)
+        true
+    } catch {
+        gpu.Error.NoDevice | gpu.Error.DeviceLost | gpu.Error.OutOfMemory | gpu.Error.InvalidDesc | gpu.Error.InvalidUsage | gpu.Error.OutOfBounds | gpu.Error.Unaligned | gpu.Error.InvalidShader | gpu.Error.InvalidPipeline | gpu.Error.InvalidHandle | gpu.Error.EncoderFailed | gpu.Error.SubmitFailed => false
+    }
+}

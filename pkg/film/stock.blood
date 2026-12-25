@@ -1,0 +1,125 @@
+/// Film-stock parameters, static 16 mm / 35 mm presets, and the `FilmStock` / `Radiance` services.
+/// Develop sits after a linear HDR `rgba32float` producer. Callers pass every buffer and stock
+/// field; nothing injects hidden time, camera, or resolution uniforms.
+namespace film
+
+/// Debug views written by FilmStock. `0` is the final print.
+pub const DEBUG_FINAL: u32 = 0u32
+pub const DEBUG_RAW_HDR: u32 = 1u32
+pub const DEBUG_HALATION_ONLY: u32 = 2u32
+pub const DEBUG_DENSITY: u32 = 3u32
+
+pub const STOCK_ID_16MM: u32 = 0u32
+pub const STOCK_ID_35MM: u32 = 1u32
+
+/// Gate, sensitometry, halation, and grain for one print. All fields are explicit inputs.
+@derive(Copy, Eq)
+pub struct FilmStockParams {
+    pub gate_width_mm: f32
+    pub iso_exposure: f32
+    pub stock_seed: u32
+    pub halation_thresh: f32
+    pub halation_radius_mm: f32
+    pub halation_rgb: [f32; 3]
+    pub d_min: [f32; 3]
+    pub d_max: [f32; 3]
+    pub gamma: [f32; 3]
+    pub log_e_mid: [f32; 3]
+    pub grain_sigma: f32
+    pub grain_size_um: f32
+    pub debug_mode: u32
+}
+
+/// Linear HDR `rgba32float` frame. `rgba.len() == width * height * 4`.
+pub struct FrameHdr {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<f32>
+}
+
+/// Display `rgba8` frame after FilmStock. `rgba.len() == width * height * 4`.
+pub struct FrameRgba8 {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+/// 16 mm high-contrast reversal-style print: heavier red halation, coarser grain, steeper gamma.
+pub const STOCK_16MM_HIGH_CONTRAST: FilmStockParams = FilmStockParams {
+    gate_width_mm: 10.26
+    iso_exposure: 1.35
+    stock_seed: 0x16A11CEu32
+    halation_thresh: 0.72
+    halation_radius_mm: 0.42
+    halation_rgb: [1.00, 0.28, 0.10]
+    d_min: [0.08, 0.07, 0.09]
+    d_max: [2.35, 2.20, 2.05]
+    gamma: [1.55, 1.48, 1.42]
+    log_e_mid: [0.05, 0.08, 0.10]
+    grain_sigma: 0.085
+    grain_size_um: 18.0
+    debug_mode: 0u32
+}
+
+/// 35 mm fine-grain print: subtler halation, smaller crystals, wider latitude.
+pub const STOCK_35MM_FINE_GRAIN: FilmStockParams = FilmStockParams {
+    gate_width_mm: 24.89
+    iso_exposure: 1.00
+    stock_seed: 0x35F1AEu32
+    halation_thresh: 1.15
+    halation_radius_mm: 0.18
+    halation_rgb: [0.42, 0.16, 0.08]
+    d_min: [0.04, 0.04, 0.05]
+    d_max: [1.85, 1.80, 1.75]
+    gamma: [0.92, 0.90, 0.88]
+    log_e_mid: [-0.05, -0.02, 0.00]
+    grain_sigma: 0.032
+    grain_size_um: 6.5
+    debug_mode: 0u32
+}
+
+/// Looks up a static stock preset. Unknown ids fall back to 35 mm fine grain.
+pub fn stock_by_id(stock_id: u32) -> FilmStockParams {
+    if stock_id == STOCK_ID_16MM { STOCK_16MM_HIGH_CONTRAST } else { STOCK_35MM_FINE_GRAIN }
+}
+
+/// Returns `params` with `debug_mode` replaced. Other fields stay unchanged.
+pub fn stock_with_debug(params: FilmStockParams, debug_mode: u32) -> FilmStockParams {
+    FilmStockParams { debug_mode, ..params }
+}
+
+/// Allocates a zeroed HDR frame.
+pub fn FrameHdr.zeros(width: u32, height: u32) -> FrameHdr {
+    let n = width.to_u64() * height.to_u64() * 4u64
+    FrameHdr { width, height, rgba: Vec.filled(n, 0.0) }
+}
+
+/// Allocates a zeroed `rgba8` frame.
+pub fn FrameRgba8.zeros(width: u32, height: u32) -> FrameRgba8 {
+    let n = width.to_u64() * height.to_u64() * 4u64
+    FrameRgba8 { width, height, rgba: Vec.filled(n, 0u8) }
+}
+
+/// Linear HDR producer. `frame_idx`, size, and stock/debug overrides are explicit.
+pub service Radiance {
+    fn shade(frame_idx: u32, width: u32, height: u32, stock_id: u32, debug_mode: u32) -> FrameHdr
+}
+
+/// Develops linear HDR into a film print. `frame_idx` and `FilmStockParams` are explicit.
+pub service FilmStock {
+    fn develop(hdr: FrameHdr, params: FilmStockParams, frame_idx: u32) -> FrameRgba8
+}
+
+/// CPU reference Radiance layer used by the headless harness and the scrub player.
+pub layer Radiance.Cpu(): Radiance {
+    fn shade(frame_idx: u32, width: u32, height: u32, stock_id: u32, debug_mode: u32) -> FrameHdr {
+        shade_frame(frame_idx, width, height, stock_id, debug_mode)
+    }
+}
+
+/// CPU reference FilmStock layer. WGSL sources live in `develop_wgsl.blood`.
+pub layer FilmStock.Cpu(): FilmStock {
+    fn develop(hdr: FrameHdr, params: FilmStockParams, frame_idx: u32) -> FrameRgba8 {
+        develop_cpu(hdr, params, frame_idx)
+    }
+}

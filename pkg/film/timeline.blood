@@ -1,0 +1,366 @@
+/// Integer 24 fps clock, data-driven cut sheet, Catmull-Rom camera tracks, and parametric SDF shots.
+/// Evaluation takes `frame_idx` and derives `t = frame_idx / 24`. Time is never accumulated.
+namespace film
+
+pub const FPS: u32 = 24u32
+pub const REEL_FRAMES: u32 = 240u32
+pub const CHECKPOINT_STRIDE: u32 = 48u32
+
+@derive(Copy, Eq, Show)
+pub enum ShotKind {
+    OrbitalSweep
+    MacroCell
+    TitleCard
+}
+
+@derive(Copy, Eq)
+pub struct CutEntry {
+    pub start_frame: u32
+    pub end_frame: u32
+    pub kind: ShotKind
+    pub stock_id: u32
+    pub camera_track_id: u32
+    pub param_offset: u32
+}
+
+/// Camera pose sampled from a Catmull-Rom spline. Stored as SoA tracks.
+@derive(Copy, std.SoA)
+pub struct CameraKeyframe {
+    pub t_sec: f64
+    pub pos_x: f64
+    pub pos_y: f64
+    pub pos_z: f64
+    pub look_x: f64
+    pub look_y: f64
+    pub look_z: f64
+    pub focal_mm: f32
+    pub aperture_f: f32
+}
+
+/// Lightweight snapshot every 48 frames for future stateful shots. Parametric shots ignore it.
+@derive(Copy, std.SoA)
+pub struct Checkpoint {
+    pub frame_idx: u32
+    pub t_sec: f64
+    pub stock_id: u32
+    pub camera_track_id: u32
+    pub pos_x: f64
+    pub pos_y: f64
+    pub pos_z: f64
+}
+
+@derive(Copy)
+pub struct CameraPose {
+    pub pos_x: f64
+    pub pos_y: f64
+    pub pos_z: f64
+    pub look_x: f64
+    pub look_y: f64
+    pub look_z: f64
+    pub focal_mm: f32
+    pub aperture_f: f32
+}
+
+/// Demo-reel cut sheet: 0..80 orbital, 80..160 macro, 160..240 title.
+pub const CUTS: [CutEntry; 3] = [
+    CutEntry { start_frame: 0u32, end_frame: 80u32, kind: ShotKind.OrbitalSweep, stock_id: STOCK_ID_35MM, camera_track_id: 0u32, param_offset: 0u32 },
+    CutEntry { start_frame: 80u32, end_frame: 160u32, kind: ShotKind.MacroCell, stock_id: STOCK_ID_16MM, camera_track_id: 1u32, param_offset: 8u32 },
+    CutEntry { start_frame: 160u32, end_frame: 240u32, kind: ShotKind.TitleCard, stock_id: STOCK_ID_35MM, camera_track_id: 2u32, param_offset: 16u32 },
+]
+
+pub const TRACK_ORBIT: [CameraKeyframe; 4] = [
+    CameraKeyframe { t_sec: 0.0, pos_x: 0.0, pos_y: 0.35, pos_z: 4.2, look_x: 0.0, look_y: 0.0, look_z: 0.0, focal_mm: 35.0, aperture_f: 2.8 },
+    CameraKeyframe { t_sec: 1.1, pos_x: 2.6, pos_y: 0.55, pos_z: 3.1, look_x: 0.0, look_y: 0.0, look_z: 0.0, focal_mm: 40.0, aperture_f: 2.4 },
+    CameraKeyframe { t_sec: 2.2, pos_x: 0.4, pos_y: 0.85, pos_z: -3.6, look_x: 0.0, look_y: 0.05, look_z: 0.0, focal_mm: 50.0, aperture_f: 2.2 },
+    CameraKeyframe { t_sec: 3.3333333333333335, pos_x: -2.4, pos_y: 0.40, pos_z: 3.4, look_x: 0.0, look_y: 0.0, look_z: 0.0, focal_mm: 35.0, aperture_f: 2.8 },
+]
+
+pub const TRACK_MACRO: [CameraKeyframe; 4] = [
+    CameraKeyframe { t_sec: 3.3333333333333335, pos_x: 0.15, pos_y: 0.10, pos_z: 1.55, look_x: 0.0, look_y: 0.0, look_z: 0.0, focal_mm: 85.0, aperture_f: 1.8 },
+    CameraKeyframe { t_sec: 4.2, pos_x: 0.05, pos_y: 0.02, pos_z: 1.25, look_x: 0.0, look_y: 0.0, look_z: 0.0, focal_mm: 90.0, aperture_f: 1.6 },
+    CameraKeyframe { t_sec: 5.0, pos_x: -0.08, pos_y: 0.06, pos_z: 1.15, look_x: 0.0, look_y: 0.0, look_z: 0.0, focal_mm: 100.0, aperture_f: 1.4 },
+    CameraKeyframe { t_sec: 6.666666666666667, pos_x: 0.12, pos_y: 0.08, pos_z: 1.40, look_x: 0.0, look_y: 0.0, look_z: 0.0, focal_mm: 85.0, aperture_f: 1.8 },
+]
+
+pub const TRACK_TITLE: [CameraKeyframe; 2] = [
+    CameraKeyframe { t_sec: 6.666666666666667, pos_x: 0.0, pos_y: 0.0, pos_z: 3.0, look_x: 0.0, look_y: 0.0, look_z: 0.0, focal_mm: 50.0, aperture_f: 8.0 },
+    CameraKeyframe { t_sec: 10.0, pos_x: 0.0, pos_y: 0.0, pos_z: 3.0, look_x: 0.0, look_y: 0.0, look_z: 0.0, focal_mm: 50.0, aperture_f: 8.0 },
+]
+
+/// Seconds from an integer frame index. Never accumulates `dt`.
+pub fn frame_time_sec(frame_idx: u32) -> f64 {
+    frame_idx.to_f64() / 24.0
+}
+
+/// O(1) cut lookup for the 3-cut demo reel. Frames past the end clamp to the last cut.
+pub fn cut_at(frame_idx: u32) -> CutEntry {
+    if frame_idx < 80u32 { CUTS[0] } else if frame_idx < 160u32 { CUTS[1] } else { CUTS[2] }
+}
+
+priv fn catmull(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
+    let t2 = t * t
+    let t3 = t2 * t
+    0.5 * ((2.0 * p1) + ((0.0 - p0) + p2) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 + ((0.0 - p0) + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+priv fn sample_track(track: [CameraKeyframe], t: f64) -> CameraPose {
+    let n = track.len()
+    if n == 0u64 {
+        return CameraPose { pos_x: 0.0, pos_y: 0.0, pos_z: 3.0, look_x: 0.0, look_y: 0.0, look_z: 0.0, focal_mm: 50.0, aperture_f: 4.0 }
+    }
+    if n == 1u64 || t <= track[0].t_sec {
+        let k = track[0]
+        return CameraPose { pos_x: k.pos_x, pos_y: k.pos_y, pos_z: k.pos_z, look_x: k.look_x, look_y: k.look_y, look_z: k.look_z, focal_mm: k.focal_mm, aperture_f: k.aperture_f }
+    }
+    if t >= track[n - 1u64].t_sec {
+        let k = track[n - 1u64]
+        return CameraPose { pos_x: k.pos_x, pos_y: k.pos_y, pos_z: k.pos_z, look_x: k.look_x, look_y: k.look_y, look_z: k.look_z, focal_mm: k.focal_mm, aperture_f: k.aperture_f }
+    }
+    let i: u64 = 0u64
+    while i + 1u64 < n && track[i + 1u64].t_sec < t { i += 1u64 }
+    let i1 = i
+    let i0 = if i1 == 0u64 { 0u64 } else { i1 - 1u64 }
+    let i2 = if i1 + 1u64 < n { i1 + 1u64 } else { n - 1u64 }
+    let i3 = if i2 + 1u64 < n { i2 + 1u64 } else { n - 1u64 }
+    let a = track[i1]
+    let b = track[i2]
+    let span = b.t_sec - a.t_sec
+    let u = if span <= 0.0 { 0.0 } else { (t - a.t_sec) / span }
+    let k0 = track[i0]
+    let k3 = track[i3]
+    CameraPose {
+        pos_x: catmull(k0.pos_x, a.pos_x, b.pos_x, k3.pos_x, u)
+        pos_y: catmull(k0.pos_y, a.pos_y, b.pos_y, k3.pos_y, u)
+        pos_z: catmull(k0.pos_z, a.pos_z, b.pos_z, k3.pos_z, u)
+        look_x: catmull(k0.look_x, a.look_x, b.look_x, k3.look_x, u)
+        look_y: catmull(k0.look_y, a.look_y, b.look_y, k3.look_y, u)
+        look_z: catmull(k0.look_z, a.look_z, b.look_z, k3.look_z, u)
+        focal_mm: catmull(k0.focal_mm.to_f64(), a.focal_mm.to_f64(), b.focal_mm.to_f64(), k3.focal_mm.to_f64(), u).to_f32()
+        aperture_f: catmull(k0.aperture_f.to_f64(), a.aperture_f.to_f64(), b.aperture_f.to_f64(), k3.aperture_f.to_f64(), u).to_f32()
+    }
+}
+
+/// Samples the camera for `frame_idx` from the cut's track. O(1) in reel length.
+pub fn camera_at(frame_idx: u32) -> CameraPose {
+    let cut = cut_at(frame_idx)
+    let t = frame_time_sec(frame_idx)
+    if cut.camera_track_id == 0u32 { sample_track(TRACK_ORBIT, t) }
+    else if cut.camera_track_id == 1u32 { sample_track(TRACK_MACRO, t) }
+    else { sample_track(TRACK_TITLE, t) }
+}
+
+/// Builds the SoA camera table for a track id.
+pub fn camera_track_soa(track_id: u32) -> CameraKeyframe.SoA {
+    let soa = CameraKeyframe.SoA.new()
+    if track_id == 0u32 {
+        for k in TRACK_ORBIT { soa.push(k) }
+    } else if track_id == 1u32 {
+        for k in TRACK_MACRO { soa.push(k) }
+    } else {
+        for k in TRACK_TITLE { soa.push(k) }
+    }
+    soa
+}
+
+/// Checkpoint table: one SoA snapshot every 48 frames.
+pub fn checkpoint_table() -> Checkpoint.SoA {
+    let soa = Checkpoint.SoA.new()
+    let f: u32 = 0u32
+    while f < REEL_FRAMES {
+        let cam = camera_at(f)
+        let cut = cut_at(f)
+        soa.push(Checkpoint {
+            frame_idx: f
+            t_sec: frame_time_sec(f)
+            stock_id: cut.stock_id
+            camera_track_id: cut.camera_track_id
+            pos_x: cam.pos_x
+            pos_y: cam.pos_y
+            pos_z: cam.pos_z
+        })
+        f += CHECKPOINT_STRIDE
+    }
+    soa
+}
+
+/// Seek is O(1) for parametric shots: pose and SDF parameters come directly from `t`.
+pub fn seek(frame_idx: u32) -> (CutEntry, CameraPose, f64) {
+    (cut_at(frame_idx), camera_at(frame_idx), frame_time_sec(frame_idx))
+}
+
+priv fn v3_sub(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> (f64, f64, f64) {
+    (ax - bx, ay - by, az - bz)
+}
+
+priv fn v3_dot(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f64 {
+    ax * bx + ay * by + az * bz
+}
+
+priv fn v3_len(x: f64, y: f64, z: f64) -> f64 {
+    std.f64.sqrt(x * x + y * y + z * z)
+}
+
+priv fn v3_norm(x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    let l = v3_len(x, y, z)
+    if l <= 1.0e-12 { (0.0, 0.0, 1.0) } else { (x / l, y / l, z / l) }
+}
+
+priv fn v3_cross(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> (f64, f64, f64) {
+    (ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx)
+}
+
+priv fn sd_sphere(px: f64, py: f64, pz: f64, r: f64) -> f64 {
+    v3_len(px, py, pz) - r
+}
+
+priv fn sd_box(px: f64, py: f64, pz: f64, bx: f64, by: f64, bz: f64) -> f64 {
+    let qx = std.f64.abs(px) - bx
+    let qy = std.f64.abs(py) - by
+    let qz = std.f64.abs(pz) - bz
+    let ox = std.f64.max(qx, 0.0)
+    let oy = std.f64.max(qy, 0.0)
+    let oz = std.f64.max(qz, 0.0)
+    v3_len(ox, oy, oz) + std.f64.min(std.f64.max(qx, std.f64.max(qy, qz)), 0.0)
+}
+
+priv fn op_union(a: f64, b: f64) -> f64 { std.f64.min(a, b) }
+
+priv fn op_smooth(a: f64, b: f64, k: f64) -> f64 {
+    let h = std.f64.max(k - std.f64.abs(a - b), 0.0) / k
+    std.f64.min(a, b) - h * h * k * 0.25
+}
+
+priv fn sdf_orbital(px: f64, py: f64, pz: f64) -> f64 {
+    let planet = sd_sphere(px, py, pz, 1.0)
+    let ring_r = std.f64.sqrt(px * px + pz * pz)
+    let ring = std.f64.max(std.f64.abs(py) - 0.025, std.f64.max(1.35 - ring_r, ring_r - 1.85))
+    op_union(planet, ring)
+}
+
+priv fn sdf_macro(px: f64, py: f64, pz: f64, t: f64) -> f64 {
+    let m = 0.18 * std.f64.sin(t * 2.2)
+    let a = sd_sphere(px - 0.22, py + m, pz, 0.38)
+    let b = sd_sphere(px + 0.26, py - 0.08, pz + m, 0.32)
+    let c = sd_sphere(px + m, py + 0.24, pz - 0.18, 0.28)
+    let d = sd_sphere(px - 0.10, py - 0.22, pz + 0.16, 0.24)
+    op_smooth(op_smooth(a, b, 0.22), op_smooth(c, d, 0.18), 0.20)
+}
+
+priv fn sdf_title(px: f64, py: f64, pz: f64) -> f64 {
+    let bar_a = sd_box(px + 0.55, py, pz, 0.12, 0.70, 0.08)
+    let bar_b = sd_box(px, py, pz, 0.12, 0.70, 0.08)
+    let bar_c = sd_box(px - 0.55, py, pz, 0.12, 0.70, 0.08)
+    let slab = sd_box(px, py + 0.85, pz, 0.95, 0.08, 0.08)
+    let mid = sd_box(px, py - 0.15, pz, 0.70, 0.10, 0.06)
+    op_union(op_union(op_union(bar_a, bar_b), bar_c), op_union(slab, mid))
+}
+
+priv fn scene_sdf(kind: ShotKind, px: f64, py: f64, pz: f64, t: f64) -> f64 {
+    match kind {
+        .OrbitalSweep => sdf_orbital(px, py, pz)
+        .MacroCell => sdf_macro(px, py, pz, t)
+        .TitleCard => sdf_title(px, py, pz)
+    }
+}
+
+priv fn sdf_normal(kind: ShotKind, px: f64, py: f64, pz: f64, t: f64) -> (f64, f64, f64) {
+    let e = 0.0015
+    let dx = scene_sdf(kind, px + e, py, pz, t) - scene_sdf(kind, px - e, py, pz, t)
+    let dy = scene_sdf(kind, px, py + e, pz, t) - scene_sdf(kind, px, py - e, pz, t)
+    let dz = scene_sdf(kind, px, py, pz + e, t) - scene_sdf(kind, px, py, pz - e, t)
+    v3_norm(dx, dy, dz)
+}
+
+priv fn raymarch(kind: ShotKind, ox: f64, oy: f64, oz: f64, dx: f64, dy: f64, dz: f64, t: f64) -> (bool, f64) {
+    let dist: f64 = 0.0
+    for _ in 0..48u64 {
+        let px = ox + dx * dist
+        let py = oy + dy * dist
+        let pz = oz + dz * dist
+        let h = scene_sdf(kind, px, py, pz, t)
+        if h < 0.0008 { return (true, dist) }
+        dist += std.f64.max(h, 0.002)
+        if dist > 12.0 { return (false, dist) }
+    }
+    (false, dist)
+}
+
+priv fn background(dx: f64, dy: f64, dz: f64) -> (f32, f32, f32) {
+    let _ = dx
+    let _ = dz
+    let g = (0.5 + 0.5 * dy).to_f32()
+    (0.01 + 0.02 * g, 0.012 + 0.02 * g, 0.03 + 0.04 * g)
+}
+
+priv fn shade_hit(kind: ShotKind, px: f64, py: f64, pz: f64, dx: f64, dy: f64, dz: f64, t: f64, frame_idx: u32) -> (f32, f32, f32) {
+    let (nx, ny, nz) = sdf_normal(kind, px, py, pz, t)
+    let (lx, ly, lz) = v3_norm(0.65, 0.55, 0.45)
+    let ndotl = std.f64.max(v3_dot(nx, ny, nz, lx, ly, lz), 0.0)
+    let (vx, vy, vz) = v3_norm(0.0 - dx, 0.0 - dy, 0.0 - dz)
+    let rim = std.f64.pow(1.0 - std.f64.max(v3_dot(nx, ny, nz, vx, vy, vz), 0.0), 3.0)
+    match kind {
+        .OrbitalSweep => {
+            let base_r = 0.18 + 0.55 * ndotl
+            let base_g = 0.22 + 0.40 * ndotl
+            let base_b = 0.35 + 0.30 * ndotl
+            let rim_e = 8.5 * rim
+            ((base_r + rim_e).to_f32(), (base_g + rim_e * 0.85).to_f32(), (base_b + rim_e * 0.55).to_f32())
+        }
+        .MacroCell => {
+            let wrap = 0.15 + 0.85 * ndotl
+            let (hx, hy, hz) = v3_norm(lx + vx, ly + vy, lz + vz)
+            let spec = std.f64.pow(std.f64.max(v3_dot(nx, ny, nz, hx, hy, hz), 0.0), 48.0)
+            let spike = if frame_idx == 120u32 { 1000.0 * spec } else { 6.0 * spec }
+            ((0.55 * wrap + spike).to_f32(), (0.22 * wrap + spike * 0.35).to_f32(), (0.18 * wrap + spike * 0.12).to_f32())
+        }
+        .TitleCard => {
+            let ink = if py > 0.7 { 0.92 } else if std.f64.abs(py + 0.15) < 0.12 { 0.45 } else { 0.08 }
+            let lit = ink * (0.35 + 0.65 * ndotl)
+            (lit.to_f32(), lit.to_f32(), (lit * 0.96).to_f32())
+        }
+    }
+}
+
+/// Renders one linear HDR frame from `frame_idx`. Stock id is accepted so callers can keep a
+/// single shade entry; radiance itself does not bake the print.
+pub fn shade_frame(frame_idx: u32, width: u32, height: u32, stock_id: u32, debug_mode: u32) -> FrameHdr {
+    let _ = stock_id
+    let _ = debug_mode
+    let (cut, cam, t) = seek(frame_idx)
+    let frame = FrameHdr.zeros(width, height)
+    let aspect = width.to_f64() / std.f64.max(height.to_f64(), 1.0)
+    let (fx, fy, fz) = v3_norm(cam.look_x - cam.pos_x, cam.look_y - cam.pos_y, cam.look_z - cam.pos_z)
+    let (rx, ry, rz) = v3_norm(v3_cross(fx, fy, fz, 0.0, 1.0, 0.0).0, v3_cross(fx, fy, fz, 0.0, 1.0, 0.0).1, v3_cross(fx, fy, fz, 0.0, 1.0, 0.0).2)
+    let (ux, uy, uz) = v3_cross(rx, ry, rz, fx, fy, fz)
+    let fov = 24.0 / std.f64.max(cam.focal_mm.to_f64(), 1.0)
+    for y in 0..height {
+        for x in 0..width {
+            let u = ((x.to_f64() + 0.5) / width.to_f64() * 2.0 - 1.0) * aspect * fov
+            let v = (1.0 - (y.to_f64() + 0.5) / height.to_f64() * 2.0) * fov
+            let (dx, dy, dz) = v3_norm(fx + rx * u + ux * v, fy + ry * u + uy * v, fz + rz * u + uz * v)
+            let (hit, dist) = raymarch(cut.kind, cam.pos_x, cam.pos_y, cam.pos_z, dx, dy, dz, t)
+            let (r, g, b) = if hit {
+                shade_hit(cut.kind, cam.pos_x + dx * dist, cam.pos_y + dy * dist, cam.pos_z + dz * dist, dx, dy, dz, t, frame_idx)
+            } else {
+                background(dx, dy, dz)
+            }
+            let i = pix_index(width, x, y)
+            frame.rgba[i] = if std.f32.is_finite(r) { r } else { 0.0 }
+            frame.rgba[i + 1u64] = if std.f32.is_finite(g) { g } else { 0.0 }
+            frame.rgba[i + 2u64] = if std.f32.is_finite(b) { b } else { 0.0 }
+            frame.rgba[i + 3u64] = 1.0
+        }
+    }
+    frame
+}
+
+/// Renders Radiance then FilmStock for one frame. Stock swap does not change scene code.
+pub fn render_print(frame_idx: u32, width: u32, height: u32, stock_id: u32, debug_mode: u32) -> (FrameHdr, FrameRgba8) {
+    let cut = cut_at(frame_idx)
+    let sid = stock_id
+    let _ = cut
+    let hdr = shade_frame(frame_idx, width, height, sid, debug_mode)
+    let params = stock_with_debug(stock_by_id(sid), debug_mode)
+    let rgba = develop_cpu(hdr, params, frame_idx)
+    (hdr, rgba)
+}

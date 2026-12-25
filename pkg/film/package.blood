@@ -1,0 +1,15 @@
+/// `film`: parametric SDF shots, integer 24 fps timeline, FilmStock develop, and audio lock.
+/// Hermetic: first-party `std`, `gpu`, `audio`, `ui`, and `verify` only.
+Package {
+    name: "film"
+    caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "gpu" },
+        Dep { name: "audio", caps: [.Fs] },
+        Dep { name: "ui", allow_ffi: true },
+        Dep { name: "verify" },
+    ]
+    batches: [
+        Batch { name: "film", include: ["pkg/film/*.blood"] }
+    ]
+}

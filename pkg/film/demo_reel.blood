@@ -1,0 +1,169 @@
+/// Ten-second (240-frame) three-cut test reel and interactive scrub player.
+/// Desktop `pkg/ui` uploads each developed `rgba8` frame. `ui.web` has no public WebGPU compute
+/// entry in this tree, so the browser host is recorded as unsupported rather than stubbed.
+namespace film.demo
+
+@derive(Copy, Eq, Show)
+pub enum PlayerMsg {
+    TogglePlay
+    StepBack
+    StepFwd
+    Jump { pct: u32 }
+    SwapStock
+    CycleDebug
+    Tick
+    Quit
+}
+
+@derive(Copy)
+pub struct Player {
+    pub frame_idx: u32
+    pub playing: bool
+    pub stock_override: Option<u32>
+    pub debug_mode: u32
+    pub image: ui.ImageId
+    pub preview_w: u32
+    pub preview_h: u32
+    pub play_origin_ns: u64
+    pub play_origin_frame: u32
+}
+
+pub fn Player.new() -> Player {
+    Player {
+        frame_idx: 0u32
+        playing: false
+        stock_override: .None
+        debug_mode: 0u32
+        image: ui.ImageId.none()
+        preview_w: 320u32
+        preview_h: 180u32
+        play_origin_ns: 0u64
+        play_origin_frame: 0u32
+    }
+}
+
+/// Active stock for the current frame, honoring a live `S` swap.
+pub fn Player.stock_id(p: Player) -> u32 {
+    match p.stock_override {
+        .Some(id) => id
+        .None => film.cut_at(p.frame_idx).stock_id
+    }
+}
+
+priv fn clamp_frame(f: u32) -> u32 {
+    if f >= film.REEL_FRAMES { film.REEL_FRAMES - 1u32 } else { f }
+}
+
+/// Applies one player message. Seek uses the integer frame clock.
+pub fn Player.apply(mut p: Player, msg: PlayerMsg) {
+    match msg {
+        .TogglePlay => {
+            p.playing = !p.playing
+            p.play_origin_ns = std.perf.now_ns()
+            p.play_origin_frame = p.frame_idx
+        }
+        .StepBack => {
+            p.playing = false
+            if p.frame_idx > 0u32 { p.frame_idx -= 1u32 }
+        }
+        .StepFwd => {
+            p.playing = false
+            p.frame_idx = clamp_frame(p.frame_idx + 1u32)
+        }
+        .Jump { pct } => {
+            p.playing = false
+            let clamped = if pct > 90u32 { 90u32 } else { pct }
+            p.frame_idx = clamp_frame((film.REEL_FRAMES * clamped) / 100u32)
+        }
+        .SwapStock => {
+            let cur = p.stock_id()
+            p.stock_override = .Some(if cur == film.STOCK_ID_16MM { film.STOCK_ID_35MM } else { film.STOCK_ID_16MM })
+        }
+        .CycleDebug => {
+            p.debug_mode = (p.debug_mode + 1u32) % 4u32
+        }
+        .Tick => {
+            if p.playing {
+                let elapsed = std.perf.now_ns() - p.play_origin_ns
+                let advanced = (elapsed * 24u64) / 1000000000u64
+                p.frame_idx = clamp_frame(p.play_origin_frame + advanced.to_u32())
+                if p.frame_idx + 1u32 >= film.REEL_FRAMES { p.playing = false }
+            }
+        }
+        .Quit => {}
+    }
+}
+
+priv fn player_draw(s: Player, mut v: ui.View<PlayerMsg>) {
+    v.col("root", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0) }) { v =>
+        v.key(ui.KeyIn.Space, ui.Mods {}, PlayerMsg.TogglePlay)
+        v.key(ui.KeyIn.Left, ui.Mods {}, PlayerMsg.StepBack)
+        v.key(ui.KeyIn.Right, ui.Mods {}, PlayerMsg.StepFwd)
+        v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods {}, PlayerMsg.SwapStock)
+        v.key(ui.KeyIn.Char { ch: 83u32 }, ui.Mods {}, PlayerMsg.SwapStock)
+        v.key(ui.KeyIn.Char { ch: 100u32 }, ui.Mods {}, PlayerMsg.CycleDebug)
+        v.key(ui.KeyIn.Char { ch: 68u32 }, ui.Mods {}, PlayerMsg.CycleDebug)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, PlayerMsg.Quit)
+        for d in 0..10u64 {
+            v.key(ui.KeyIn.Char { ch: 48u32 + d.to_u32() }, ui.Mods {}, PlayerMsg.Jump { pct: d.to_u32() * 10u32 })
+        }
+        let cut = film.cut_at(s.frame_idx)
+        v.text("hud", "frame ${s.frame_idx}  t=${film.frame_time_sec(s.frame_idx)}  stock=${s.stock_id()}  debug=${s.debug_mode}  ${cut.kind}", ui.StyleId.none())
+        v.image("frame", ui.Size { w: 640.0, h: 360.0 }, s.image)
+        v.text("help", "Space play/pause  Left/Right step  0-9 jump  S stock  D debug", ui.StyleId.none())
+    }
+}
+
+priv fn player_on(mut s: Player, move msg: PlayerMsg, move cmds: ui.Cmds<PlayerMsg>) -> ui.Cmds<PlayerMsg> {
+    match msg {
+        .Quit => cmds.quit()
+        .Tick => s.apply(PlayerMsg.Tick)
+        .TogglePlay => s.apply(PlayerMsg.TogglePlay)
+        .StepBack => s.apply(PlayerMsg.StepBack)
+        .StepFwd => s.apply(PlayerMsg.StepFwd)
+        .Jump { pct } => s.apply(PlayerMsg.Jump { pct })
+        .SwapStock => s.apply(PlayerMsg.SwapStock)
+        .CycleDebug => s.apply(PlayerMsg.CycleDebug)
+    }
+    cmds
+}
+
+priv fn upload_preview(mut sh: ui.Window, mut app: Player) needs { ui.WindowHost } {
+    let (_, rgba) = film.render_print(app.frame_idx, app.preview_w, app.preview_h, app.stock_id(), app.debug_mode)
+    if app.image.is_none() {
+        app.image = sh.upload_image(rgba.rgba.view_of(), app.preview_w.to_u64(), app.preview_h.to_u64())
+    } else {
+        app.image = sh.replace_image(app.image, rgba.rgba.view_of(), app.preview_w.to_u64(), app.preview_h.to_u64())
+    }
+}
+
+/// Desktop scrub player. Returns 2 when the native window cannot open.
+pub fn run_player() -> u8 needs { ui.WindowHost } {
+    let sh = ui.Window.open(800.0, 480.0, "Blood film reel", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+    let app = Player.new()
+    upload_preview(mut sh, mut app)
+    let w = ui.Scene.open<PlayerMsg>(64u64, 800.0, 480.0)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let text = ui.OutlineText { advance: 8.5 }
+    let open = true
+    while open {
+        app.apply(PlayerMsg.Tick)
+        upload_preview(mut sh, mut app)
+        w.invalidate()
+        open = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
+            sh.poll_inputs_with(12u64, mut into, mut w, mut app, text, player_draw, player_on)
+        }
+        if open {
+            let kind = w.step_with(app, mut sh, text, player_draw)
+            if !(kind is ui.engine.FrameKind.Idle) {
+                let _ = sh.present(mut w, kind, w.wants_frame())
+            }
+        }
+    }
+    sh.close()
+    0u8
+}
+
+pub fn main() -> u8 { provide { ui.WindowHost } { run_player() } }

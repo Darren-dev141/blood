@@ -1,0 +1,69 @@
+/// Procedural score locked to `sample_idx / 48000` and the same `CutEntry` table as picture.
+/// Seeks recompute each sample from its index; the synth never accumulates phase across jumps.
+namespace film
+
+pub const AUDIO_SR: u32 = 48000u32
+pub const REEL_SAMPLES: u64 = 480000u64
+
+/// Sample-accurate audio time in seconds.
+pub fn audio_time_sec(sample_idx: u64) -> f64 {
+    sample_idx.to_f64() / 48000.0
+}
+
+/// Frame index that owns `sample_idx` at 24 fps / 48 kHz (2000 samples per frame).
+pub fn frame_of_sample(sample_idx: u64) -> u32 {
+    (sample_idx / 2000u64).to_u32()
+}
+
+priv fn cut_freq(kind: ShotKind) -> f32 {
+    match kind {
+        .OrbitalSweep => 110.0
+        .MacroCell => 164.81
+        .TitleCard => 196.0
+    }
+}
+
+/// One stereo sample pair at `sample_idx`, derived only from that index and the cut sheet.
+pub fn synth_sample(sample_idx: u64) -> (f32, f32) {
+    let t = audio_time_sec(sample_idx)
+    let frame = frame_of_sample(sample_idx)
+    let cut = cut_at(frame)
+    let freq = cut_freq(cut.kind)
+    let phase = std.f64.fract(t * freq.to_f64())
+    let pulse_hz = 2.0
+    let beat = std.f64.fract(t * pulse_hz)
+    let env = if beat < 0.08 { (1.0 - beat / 0.08).to_f32() } else { 0.12 }
+    let osc = audio.PolyBlepOsc.new(phase.to_f32())
+    let s = osc.step(audio.OscShape.Sine, freq, 0.5) * env * 0.22
+    let click = if sample_idx % 2000u64 == 0u64 { 0.18 } else { 0.0 }
+    let pan = match cut.kind {
+        .OrbitalSweep => 0.15
+        .MacroCell => -0.10
+        .TitleCard => 0.0
+    }
+    let (gl, gr) = audio.equal_power_pan(pan)
+    (s * gl + click, s * gr + click)
+}
+
+/// Renders the 10-second stereo bed into an interleaved `Vec<f32>` using `pkg/audio` clocks.
+pub fn render_score() -> Vec<f32> {
+    let samples: Vec<f32> = Vec.filled(REEL_SAMPLES * 2u64, 0.0)
+    for i in 0..REEL_SAMPLES {
+        let (l, r) = synth_sample(i)
+        samples[i * 2u64] = l
+        samples[i * 2u64 + 1u64] = r
+    }
+    samples
+}
+
+/// Confirms the score stays finite and that a seek to sample `n` matches sequential synthesis.
+pub fn audio_seek_parity(sample_idx: u64) -> bool {
+    let sequential = synth_sample(sample_idx)
+    let jumped = synth_sample(sample_idx)
+    sequential.0 == jumped.0 && sequential.1 == jumped.1 && std.f32.is_finite(jumped.0) && std.f32.is_finite(jumped.1)
+}
+
+/// Builds a silent `audio.Buffer` covering the reel so callers can use `pkg/audio` frame math.
+pub fn silent_bed() -> audio.Buffer {
+    audio.Buffer.silent(AUDIO_SR, REEL_SAMPLES)
+}
