@@ -1,0 +1,154 @@
+namespace blood.drive
+
+priv fn run_tool(argv: Vec<str>) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = std.sys.Process.run_status(std.sys.argv_command(argv))?
+    blood.drive_core.exit_code(out.status) == 0
+}
+
+priv fn list_sorted(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+    blood.sorted<str>([e.name.clone() for e in entries])
+}
+
+test "native test verdict and run caches track depfile headers, LIBRARY_PATH, and reject init sections" {
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let saved = bp_save_env(["LIBRARY_PATH", "BLOOD_NO_VERDICT_CACHE", "BLOOD_QUERY_V2_COLD", "BLOOD_CACHE_DIR"])
+        defer { bp_restore_env(saved) }
+        for k in ["LIBRARY_PATH", "BLOOD_NO_VERDICT_CACHE", "BLOOD_QUERY_V2_COLD"] { bp_unsetenv(k) }
+
+        let dir = std.os.temp_dir(sse_tmp(), "native-verdict-proof")?
+        defer { std.os.remove_all(dir) ?? () }
+        let tc_cache = "$dir/tc-cache"
+        std.os.mkdir(tc_cache, 0o700)?
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", tc_cache)
+        kf_seed_std(dir)?
+        let disk = blood.drive_core.system_disk()
+        let req = TestRequest {}
+        let cc = blood.drive_core.cc_program()
+
+        // 1. Parent-directory and external `#include` headers outside `c_sources`'s parent dir
+        // invalidate both `k2-runs` and `k2-verdicts`, while unchanged runs stay cached.
+        let hdr_app = "$dir/hdr_app"
+        let ext_dir = "$dir/ext_hdr"
+        let hdr_db = "$dir/hdr_db"
+        std.os.mkdir_all("$hdr_app/csrc")?
+        std.os.mkdir_all("$hdr_app/other")?
+        std.os.mkdir_all(ext_dir)?
+        std.sys.Fs.write("$hdr_app/package.blood", std.bytes.of_str(
+            "Package {\n  name: \"hdr_app\"\n  version: \"0.1.0\"\n  ffi: .Some { value: Ffi {\n    symbols: [\"c_ok\"]\n    common: Link { c_sources: [\"csrc/a.c\"] }\n  } }\n}\n",
+        ))?
+        std.sys.Fs.write("$hdr_app/other/h.h", std.bytes.of_str("#define HV 1\n"))?
+        std.sys.Fs.write("$ext_dir/ext.h", std.bytes.of_str("#define EV 2\n"))?
+        std.sys.Fs.write("$hdr_app/csrc/a.c", std.bytes.of_str("#include \"../other/h.h\"\n#include \"$ext_dir/ext.h\"\nint c_ok(void) { return HV + EV; }\n"))?
+        std.sys.Fs.write("$hdr_app/t_tests.blood", std.bytes.of_str("namespace hdr_app\ntest \"p\" { assert 1u64 == 1u64 }\n"))?
+
+        let h1 = kv_remembered_db(mut disk, dir, hdr_db, hdr_app, req)?
+        assert h1.ok && !h1.replayed && h1.executed == 1 && h1.cached == 0
+        let h2 = kv_remembered_db(mut disk, dir, hdr_db, hdr_app, req)?
+        assert h2.ok && h2.replayed && h2.executed == 0 && h2.cached == 1
+
+        // Without `k2-runs`, `k2-verdicts` alone hits when unchanged and misses after editing
+        // `../other/h.h`.
+        std.os.remove_all("$hdr_db/$K2_RUN_LEAF") ?? ()
+        let h2_verdict = kv_remembered_db(mut disk, dir, hdr_db, hdr_app, req)?
+        assert h2_verdict.ok && !h2_verdict.replayed && h2_verdict.executed == 0 && h2_verdict.cached == 1
+        std.os.remove_all("$hdr_db/$K2_RUN_LEAF") ?? ()
+        std.sys.Fs.write("$hdr_app/other/h.h", std.bytes.of_str("#define HV 9\n"))?
+        let h3 = kv_remembered_db(mut disk, dir, hdr_db, hdr_app, req)?
+        assert h3.ok && !h3.replayed && h3.executed == 1 && h3.cached == 0
+        let h4 = kv_remembered_db(mut disk, dir, hdr_db, hdr_app, req)?
+        assert h4.ok && h4.replayed && h4.executed == 0 && h4.cached == 1
+
+        // Edit external header to `#error` with `k2-runs` intact: both caches must miss and fail.
+        std.sys.Fs.write("$ext_dir/ext.h", std.bytes.of_str("#error BROKEN_EXT_HEADER\n"))?
+        let h5: Option<K2Receipt> = try kv_remembered_db(mut disk, dir, hdr_db, hdr_app, req)
+        assert match h5 { .Some(rec) => !rec.ok && rec.cached == 0, .None => true }
+
+        // `--frozen` with `c_sources` and a fresh valid header must not write probe receipts into
+        // `$db/k2-objects`.
+        std.sys.Fs.write("$ext_dir/ext.h", std.bytes.of_str("#define EV 3\n"))?
+        let objs_before = list_sorted("$hdr_db/k2-objects")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(77), "")?
+        let lib_f = kf_open_std(mut disk, dir, id)?
+        let prof_f = blood.drive_core.RunProfile.off()
+        let inv_f = CliInvocation { db: hdr_db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Test { req: req.clone() } }
+        let _: Option<K2Receipt> = try k2_test_remembered_with_fs(mut disk, inv_f, req, hdr_app, hdr_app, mut lib_f, id, mut prof_f, true)
+        assert list_sorted("$hdr_db/k2-objects") == objs_before
+
+        // 2. `LIBRARY_PATH` archive replacement and deletion invalidate both caches with the env
+        // var string unchanged.
+        let lp_dir = "$dir/lp"
+        let lp_app = "$dir/lp_app"
+        let lp_db = "$dir/lp_db"
+        std.os.mkdir_all(lp_dir)?
+        std.os.mkdir_all(lp_app)?
+        std.sys.Fs.write("$dir/d.c", std.bytes.of_str("int c_d(void) { return 1; }\n"))?
+        assert run_tool([cc.clone(), "-c", "$dir/d.c", "-o", "$dir/d.o"])?
+        assert run_tool(["ar", "rcs", "$lp_dir/libmylib.a", "$dir/d.o"])?
+        std.sys.Fs.write("$lp_app/package.blood", std.bytes.of_str(
+            "Package {\n  name: \"lp_app\"\n  version: \"0.1.0\"\n  ffi: .Some { value: Ffi {\n    symbols: [\"c_d\"]\n    common: Link { libs: [\"mylib\"] }\n  } }\n}\n",
+        ))?
+        std.sys.Fs.write("$lp_app/t_tests.blood", std.bytes.of_str("namespace lp_app\ntest \"p\" { assert 1u64 == 1u64 }\n"))?
+        blood.drive_core.host_setenv("LIBRARY_PATH", lp_dir)
+        let l1 = kv_remembered_db(mut disk, dir, lp_db, lp_app, req)?
+        assert l1.ok && !l1.replayed && l1.executed == 1 && l1.cached == 0
+        let l2 = kv_remembered_db(mut disk, dir, lp_db, lp_app, req)?
+        assert l2.ok && l2.replayed && l2.executed == 0 && l2.cached == 1
+
+        std.sys.Fs.write("$dir/d.c", std.bytes.of_str("int c_d(void) { return 2; }\n"))?
+        assert run_tool([cc.clone(), "-c", "$dir/d.c", "-o", "$dir/d.o"])?
+        std.sys.Fs.remove("$lp_dir/libmylib.a")?
+        assert run_tool(["ar", "rcs", "$lp_dir/libmylib.a", "$dir/d.o"])?
+        let l3 = kv_remembered_db(mut disk, dir, lp_db, lp_app, req)?
+        assert l3.ok && !l3.replayed && l3.executed == 1 && l3.cached == 0
+
+        std.sys.Fs.remove("$lp_dir/libmylib.a")?
+        let l4: Option<K2Receipt> = try kv_remembered_db(mut disk, dir, lp_db, lp_app, req)
+        assert match l4 { .Some(rec) => !rec.ok && rec.cached == 0, .None => true }
+        bp_unsetenv("LIBRARY_PATH")
+
+        // 3. Packages with C constructor or destructor sections (in `c_sources` or `native_objs`)
+        // are never cached in `k2-verdicts` or `k2-runs`.
+        let ctor_app = "$dir/ctor_app"
+        let ctor_db = "$dir/ctor_db"
+        let flag = "$dir/fail_flag"
+        std.os.mkdir_all(ctor_app)?
+        std.sys.Fs.write("$ctor_app/package.blood", std.bytes.of_str(
+            "Package {\n  name: \"ctor_app\"\n  version: \"0.1.0\"\n  ffi: .Some { value: Ffi {\n    symbols: [\"c_ctor\"]\n    common: Link { c_sources: [\"ctor.c\"] }\n  } }\n}\n",
+        ))?
+        std.sys.Fs.write("$ctor_app/ctor.c", std.bytes.of_str(
+            "#include <stdio.h>\n#include <stdlib.h>\n__attribute__((constructor)) static void init_fn(void) {\n  FILE *f = fopen(\"$flag\", \"r\");\n  if (f) { fclose(f); _Exit(81); }\n}\nint c_ctor(void) { return 0; }\n",
+        ))?
+        std.sys.Fs.write("$ctor_app/t_tests.blood", std.bytes.of_str("namespace ctor_app\ntest \"p\" { assert 1u64 == 1u64 }\n"))?
+        let c1 = kv_remembered_db(mut disk, dir, ctor_db, ctor_app, req)?
+        assert c1.ok && c1.executed == 1 && c1.cached == 0
+        std.sys.Fs.write(flag, std.bytes.of_str("1"))?
+        let c2 = kv_remembered_db(mut disk, dir, ctor_db, ctor_app, req)?
+        assert !c2.ok && !c2.replayed && c2.cached == 0 && c2.failed == 1
+
+        // A C destructor in `c_sources` is likewise never cached, and a prebuilt `native_objs`
+        // entry with a destructor section is rejected by `native_proof_check` while a plain `.o`
+        // passes.
+        let dtor_app = "$dir/dtor_app"
+        let dtor_db = "$dir/dtor_db"
+        std.os.mkdir_all(dtor_app)?
+        std.sys.Fs.write("$dtor_app/dtor.c", std.bytes.of_str("__attribute__((destructor)) static void fini_fn(void) {}\nint c_dtor(void) { return 0; }\n"))?
+        std.sys.Fs.write("$dtor_app/package.blood", std.bytes.of_str(
+            "Package {\n  name: \"dtor_app\"\n  version: \"0.1.0\"\n  ffi: .Some { value: Ffi {\n    symbols: [\"c_dtor\"]\n    common: Link { c_sources: [\"dtor.c\"] }\n  } }\n}\n",
+        ))?
+        std.sys.Fs.write("$dtor_app/t_tests.blood", std.bytes.of_str("namespace dtor_app\ntest \"p\" { assert 1u64 == 1u64 }\n"))?
+        let d1 = kv_remembered_db(mut disk, dir, dtor_db, dtor_app, req)?
+        assert d1.ok && d1.executed == 1 && d1.cached == 0
+        let d2 = kv_remembered_db(mut disk, dir, dtor_db, dtor_app, req)?
+        assert d2.ok && !d2.replayed && d2.executed == 1 && d2.cached == 0
+
+        let dtor_obj = "$dir/dtor.o"
+        assert run_tool([cc, "-c", "$dtor_app/dtor.c", "-o", dtor_obj.clone()])?
+        let host = blood.drive_core.physical_host_target().triple()
+        let dtor_row = K2NativeRow { native_objs: [dtor_obj] }
+        assert native_proof_check(disk, dtor_db, host, dtor_row, .Writable) is .Skip { why: .InitSections { .. } }
+        let clean_row = K2NativeRow { native_objs: ["$dir/d.o"] }
+        assert native_proof_check(disk, dtor_db, host, clean_row, .Writable) is .Ok { .. }
+    }
+}

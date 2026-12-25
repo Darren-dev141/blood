@@ -1,0 +1,255 @@
+namespace blood.emit
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    for shift in [0u32, 8u32, 16u32, 24u32] {
+        out.push(((v >> shift) & 0xFFu32).to_u8())
+    }
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    for shift in [24u32, 16u32, 8u32, 0u32] {
+        out.push(((v >> shift) & 0xFFu32).to_u8())
+    }
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    for shift in [0u64, 8u64, 16u64, 24u64, 32u64, 40u64, 48u64, 56u64] {
+        out.push(((v >> shift) & 0xFFu64).to_u8())
+    }
+}
+
+priv fn push_zeros(mut out: Vec<u8>, n: u64) {
+    for _ in 0..n { out.push(0u8) }
+}
+
+priv fn push_padded(mut out: Vec<u8>, text: str, width: u64, pad: u8) {
+    let raw = std.bytes.of_str(text)
+    let take = if raw.len() < width { raw.len() } else { width }
+    for i in 0..take { out.push(raw[i]) }
+    for _ in take..width { out.push(pad) }
+}
+
+priv fn push_elf_shdr(mut out: Vec<u8>, name_off: u32, sh_type: u32, flags: u64, offset: u64, size: u64) {
+    push_u32_le(mut out, name_off)
+    push_u32_le(mut out, sh_type)
+    push_u64_le(mut out, flags)
+    push_u64_le(mut out, 0u64)
+    push_u64_le(mut out, offset)
+    push_u64_le(mut out, size)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, 0u32)
+    push_u64_le(mut out, 1u64)
+    push_u64_le(mut out, 0u64)
+}
+
+priv fn make_elf64(e_type: u16, sec_name: str, sec_type: u32, strtab_flags: u64, shstrndx: u16) -> Vec<u8> {
+    let strtab: Vec<u8> = [0u8]
+    let sec_off = strtab.len().to_u32()
+    for b in std.bytes.of_str(sec_name) { strtab.push(b) }
+    strtab.push(0u8)
+    let shstr_off = strtab.len().to_u32()
+    for b in std.bytes.of_str(".shstrtab") { strtab.push(b) }
+    strtab.push(0u8)
+    let sh_off: u64 = 64u64
+    let sh_num: u16 = 3u16
+    let str_file_off: u64 = sh_off + 3u64 * 64u64
+    let out: Vec<u8> = [0x7Fu8, 'E', 'L', 'F', 2u8, 1u8, 1u8, 0u8]
+    push_zeros(mut out, 8u64)
+    push_u16_le(mut out, e_type)
+    push_u16_le(mut out, 0x3Eu16)
+    push_u32_le(mut out, 1u32)
+    push_u64_le(mut out, 0u64)
+    push_u64_le(mut out, 0u64)
+    push_u64_le(mut out, sh_off)
+    push_u32_le(mut out, 0u32)
+    push_u16_le(mut out, 64u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 64u16)
+    push_u16_le(mut out, sh_num)
+    push_u16_le(mut out, shstrndx)
+    push_elf_shdr(mut out, 0u32, 0u32, 0u64, 0u64, 0u64)
+    push_elf_shdr(mut out, sec_off, sec_type, 0u64, str_file_off, 0u64)
+    push_elf_shdr(mut out, shstr_off, 3u32, strtab_flags, str_file_off, strtab.len())
+    for b in strtab { out.push(b) }
+    out
+}
+
+priv fn make_macho64(filetype: u32, sectname: str, segname: str, flags: u32) -> Vec<u8> {
+    let cmdsize: u32 = 72u32 + 80u32
+    let out: Vec<u8> = []
+    push_u32_le(mut out, binfmt.MH_MAGIC_64)
+    push_u32_le(mut out, binfmt.CPU_TYPE_ARM64)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, filetype)
+    push_u32_le(mut out, 1u32)
+    push_u32_le(mut out, cmdsize)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, binfmt.LC_SEGMENT_64)
+    push_u32_le(mut out, cmdsize)
+    push_padded(mut out, "", 16u64, 0u8)
+    push_u64_le(mut out, 0u64)
+    push_u64_le(mut out, 0u64)
+    push_u64_le(mut out, 0u64)
+    push_u64_le(mut out, 0u64)
+    push_u32_le(mut out, 7u32)
+    push_u32_le(mut out, 7u32)
+    push_u32_le(mut out, 1u32)
+    push_u32_le(mut out, 0u32)
+    push_padded(mut out, sectname, 16u64, 0u8)
+    push_padded(mut out, segname, 16u64, 0u8)
+    push_u64_le(mut out, 0u64)
+    push_u64_le(mut out, 0u64)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, flags)
+    push_zeros(mut out, 12u64)
+    out
+}
+
+priv fn make_fat_macho(first: [u8], second: [u8]) -> Vec<u8> {
+    let off_a: u32 = 8u32 + 2u32 * 20u32
+    let off_b: u32 = off_a + first.len().to_u32()
+    let out: Vec<u8> = []
+    push_u32_be(mut out, binfmt.FAT_MAGIC)
+    push_u32_be(mut out, 2u32)
+    for (cpu, off, sz) in [(binfmt.CPU_TYPE_X86_64, off_a, first.len().to_u32()), (binfmt.CPU_TYPE_ARM64, off_b, second.len().to_u32())] {
+        push_u32_be(mut out, cpu)
+        push_u32_be(mut out, 0u32)
+        push_u32_be(mut out, off)
+        push_u32_be(mut out, sz)
+        push_u32_be(mut out, 0u32)
+    }
+    for b in first { out.push(b) }
+    for b in second { out.push(b) }
+    out
+}
+
+priv fn make_coff(name: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(name)
+    let use_strtab = raw.len() > 8u64
+    let out: Vec<u8> = []
+    push_u16_le(mut out, 0x8664u16)
+    push_u16_le(mut out, 1u16)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, if use_strtab { 60u32 } else { 0u32 })
+    push_u32_le(mut out, 0u32)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    if use_strtab {
+        push_padded(mut out, "/4", 8u64, 0u8)
+    } else {
+        push_padded(mut out, name, 8u64, 0u8)
+    }
+    push_zeros(mut out, 32u64)
+    if use_strtab {
+        push_u32_le(mut out, (4u64 + raw.len() + 1u64).to_u32())
+        for b in raw { out.push(b) }
+        out.push(0u8)
+    }
+    out
+}
+
+priv fn make_coff_short_import(ver: u16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0xFFFFu16)
+    push_u16_le(mut out, ver)
+    push_u16_le(mut out, 0x8664u16)
+    push_zeros(mut out, 12u64)
+    out
+}
+
+priv fn make_ar(members: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in b"!<arch>\n" { out.push(b) }
+    for (name, payload) in members {
+        push_padded(mut out, name, 16u64, ' ')
+        push_padded(mut out, "0", 12u64, ' ')
+        push_padded(mut out, "0", 6u64, ' ')
+        push_padded(mut out, "0", 6u64, ' ')
+        push_padded(mut out, "100644", 8u64, ' ')
+        push_padded(mut out, "${payload.len()}", 10u64, ' ')
+        out.push('`')
+        out.push('\n')
+        for b in payload { out.push(b) }
+        if (payload.len() & 1u64) == 1u64 { out.push('\n') }
+    }
+    out
+}
+
+test "object_init_sections classifies ELF64, Mach-O 64, COFF, archives, fat binaries, and fails closed" {
+    let elf_clean = make_elf64(1u16, ".text", 1u32, 0u64, 2u16)
+    assert object_init_sections(elf_clean.view_of(), .Elf) is .Absent
+    assert object_init_sections(make_elf64(1u16, ".text.init", 1u32, 0u64, 2u16).view_of(), .Elf) is .Absent
+    assert object_init_sections(make_elf64(1u16, ".init_other", 1u32, 0u64, 2u16).view_of(), .Elf) is .Absent
+    for sh_type in [14u32, 15u32, 16u32] {
+        assert object_init_sections(make_elf64(1u16, ".custom", sh_type, 0u64, 2u16).view_of(), .Elf) is .Present
+    }
+    for name in [
+        ".init", ".fini", ".ctors", ".ctors.65434", ".dtors", ".dtors.00100",
+        ".preinit_array", ".preinit_array.1", ".init_array", ".init_array.00101",
+        ".fini_array", ".fini_array.00101",
+    ] {
+        assert object_init_sections(make_elf64(1u16, name, 1u32, 0u64, 2u16).view_of(), .Elf) is .Present
+    }
+    assert object_init_sections(make_elf64(1u16, ".text", 1u32, 0u64, 0u16).view_of(), .Elf) is .Unknown
+    assert object_init_sections(make_elf64(1u16, ".custom", 14u32, 0u64, 0u16).view_of(), .Elf) is .Present
+    assert object_init_sections(make_elf64(1u16, ".text", 1u32, 0x800u64, 2u16).view_of(), .Elf) is .Unknown
+    assert object_init_sections(make_elf64(3u16, ".text", 1u32, 0u64, 2u16).view_of(), .Elf) is .Unknown
+    let elf_ctor = make_elf64(1u16, ".init_array", 14u32, 0u64, 2u16)
+    let elf_bad = make_elf64(1u16, ".text", 1u32, 0u64, 0u16)
+    assert object_init_sections(make_ar([("a.o/", elf_clean.clone()), ("b.o/", elf_clean.clone())]).view_of(), .Elf) is .Absent
+    assert object_init_sections(make_ar([("a.o/", elf_clean.clone()), ("b.o/", elf_bad.clone())]).view_of(), .Elf) is .Unknown
+    assert object_init_sections(make_ar([("a.o/", elf_bad), ("b.o/", elf_ctor)]).view_of(), .Elf) is .Present
+
+    let mach_clean = make_macho64(binfmt.MH_OBJECT, "__text", "__TEXT", 0u32)
+    let mach_ctor = make_macho64(binfmt.MH_OBJECT, "__custom", "__DATA", 0x09u32)
+    let mach_dylib = make_macho64(binfmt.MH_DYLIB, "__text", "__TEXT", 0u32)
+    assert object_init_sections(mach_clean.view_of(), .MachO) is .Absent
+    for kind in [0x09u32, 0x0Au32, 0x16u32] {
+        assert object_init_sections(make_macho64(binfmt.MH_OBJECT, "__custom", "__DATA", kind).view_of(), .MachO) is .Present
+    }
+    for name in ["__mod_init_func", "__mod_term_func", "__init_offsets", "__objc_nlclslist", "__objc_nlcatlist"] {
+        assert object_init_sections(make_macho64(binfmt.MH_OBJECT, name, "__DATA", 0u32).view_of(), .MachO) is .Present
+    }
+    assert object_init_sections(mach_dylib.view_of(), .MachO) is .Unknown
+    let mach32: Vec<u8> = [0xCEu8, 0xFAu8, 0xEDu8, 0xFEu8]
+    push_zeros(mut mach32, 24u64)
+    assert object_init_sections(mach32.view_of(), .MachO) is .Unknown
+    assert object_init_sections(make_fat_macho(mach_clean.view_of(), mach_clean.view_of()).view_of(), .MachO) is .Absent
+    assert object_init_sections(make_fat_macho(mach_dylib.view_of(), mach_ctor.view_of()).view_of(), .MachO) is .Present
+    assert object_init_sections(make_fat_macho(mach_clean.view_of(), mach_dylib.view_of()).view_of(), .MachO) is .Unknown
+    assert object_init_sections(make_ar([("a.o/", mach_clean), ("b.o/", mach_ctor)]).view_of(), .MachO) is .Present
+
+    let coff_clean = make_coff(".text")
+    assert object_init_sections(coff_clean.view_of(), .Coff) is .Absent
+    assert object_init_sections(make_coff(".tls$$").view_of(), .Coff) is .Absent
+    for name in [".CRT", ".CRT$$XCU", ".CRT$$XIA", ".CRT$$XLB", ".CRT$$XTA", ".CRT$$XCU_long", ".ctors", ".ctors.1", ".dtors", ".dtors.1"] {
+        assert object_init_sections(make_coff(name).view_of(), .Coff) is .Present
+    }
+    let coff_imp = make_coff_short_import(0u16)
+    assert object_init_sections(coff_imp.view_of(), .Coff) is .Unknown
+    assert object_init_sections(make_coff_short_import(2u16).view_of(), .Coff) is .Unknown
+    assert object_init_sections(make_ar([("imp.obj/", coff_imp), ("a.obj/", coff_clean.clone())]).view_of(), .Coff) is .Absent
+    assert object_init_sections(make_ar([("a.obj/", coff_clean), ("c.obj/", make_coff(".CRT$$XCU"))]).view_of(), .Coff) is .Present
+    let coff_bad_str = make_coff("/99")
+    assert object_init_sections(coff_bad_str.view_of(), .Coff) is .Unknown
+
+    // Bitcode, thin archives, Wasm, and truncated inputs all fail closed to `.Unknown`.
+    for fmt in [compiler.ObjFormat.Elf, compiler.ObjFormat.MachO, compiler.ObjFormat.Coff, compiler.ObjFormat.Wasm] {
+        assert object_init_sections([0x42u8, 0x43u8, 0xC0u8, 0xDEu8], fmt) is .Unknown
+        assert object_init_sections([0xDEu8, 0xC0u8, 0x17u8, 0x0Bu8], fmt) is .Unknown
+        assert object_init_sections(b"!<thin>\n", fmt) is .Unknown
+        assert object_init_sections(b"bad", fmt) is .Unknown
+    }
+    assert object_init_sections([0x00u8, 0x61u8, 0x73u8, 0x6Du8, 1u8, 0u8, 0u8, 0u8], .Wasm) is .Unknown
+}
