@@ -1643,3 +1643,135 @@ test "OSC 133 prompt marks snapshot exit status, render gutter marks, and coales
     assert same_row_pane.snap_prompts.len() == 1
     assert same_row_pane.snap_prompts[0] == PromptEntry { abs_row: 0, status: .Pending }
 }
+
+priv fn count_frosted_quads(shell: ui.Window) -> u64 {
+    let count: u64 = 0
+    for quad in shell.core.fb.quads {
+        if (quad.flags & ui.engine.QUAD_FROST) != 0u32 {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn has_text_run(scene: ui.Scene<u8>, shell: ui.Window, want: str) -> bool {
+    let bytes = scene.slab.v.decl.bytes.view_of()
+    for run in shell.core.fb.runs {
+        if rnt_bytes_eq(bytes, run.byte_off.to_u64(), run.byte_len.to_u64(), want) {
+            return true
+        }
+    }
+    false
+}
+
+test "perceptual_dim_alpha strengthens dark veils, softens light ones, and stays monotonic" {
+    assert srgb_appearance(Theme.dark().bg) is .Dark
+    assert srgb_appearance(Theme.light().bg) is .Light
+
+    for appearance in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        assert perceptual_dim_alpha(0.0, appearance) == 0.0
+        assert perceptual_dim_alpha(-0.2, appearance) == 0.0
+        assert perceptual_dim_alpha(0.0 / 0.0, appearance) == 0.0
+        assert perceptual_dim_alpha(1.0, appearance) == 1.0
+        assert perceptual_dim_alpha(4.0, appearance) == 1.0
+        let previous: f32 = 0.0
+        for step in 1..=20u64 {
+            let veil = perceptual_dim_alpha(step.to_f32() / 20.0, appearance)
+            assert veil > previous
+            previous = veil
+        }
+    }
+
+    let dark = perceptual_dim_alpha(0.15, .Dark)
+    assert dark > 0.29 && dark < 0.31
+    let light = perceptual_dim_alpha(0.15, .Light)
+    assert light > 0.07 && light < 0.085
+}
+
+test "Find pill speaks its label without drawing it, stays inside narrow panes, and frosts only when focused" {
+    let pill_id = ui.key("term_root").child("term_find_wrap").child("term_find_pill")
+    let text = ui.OutlineText { advance: 8.4 }
+
+    let pane = PaneState.new(6, 40, .Dark)
+    rnt_feed(mut pane, "plain")
+    pane.set_find_query("needle")
+    let app = RntApp { pane: move pane }
+    let focused_scene = ui.Scene.open<u8>(256, 400.0, 140.0)
+    defer focused_scene.close()
+    focused_scene.prefer(.Instant)
+    let focused_shell = ui.Window.headless(.Dark)
+    let _ = focused_scene.step_with(app, mut focused_shell, text, rnt_app_draw)
+    assert focused_scene.a11y.speak(pill_id).contains("Find in terminal: needle")
+    assert has_text_run(focused_scene, focused_shell, "needle")
+    assert !has_text_run(focused_scene, focused_shell, "Find: needle")
+    assert count_frosted_quads(focused_shell) == 1
+    let .Some(pill) = focused_scene.rect_of(pill_id) else { assert false; return }
+    assert pill.h == FIND_PILL_HEIGHT_PT && pill.w >= FIND_PILL_MIN_WIDTH_PT
+    let .Some(counter) = focused_scene.rect_of(pill_id.child("cnt")) else { assert false; return }
+    assert std.f32.abs(pill.right() - counter.right() - 14.0) < 0.1
+
+    app.pane.focused = false
+    let unfocused_scene = ui.Scene.open<u8>(256, 400.0, 140.0)
+    defer unfocused_scene.close()
+    unfocused_scene.prefer(.Instant)
+    let unfocused_shell = ui.Window.headless(.Dark)
+    let _ = unfocused_scene.step_with(app, mut unfocused_shell, text, rnt_app_draw)
+    assert unfocused_scene.rect_of(pill_id) is .Some(_)
+    assert count_frosted_quads(unfocused_shell) == 0
+
+    let narrow = PaneState.new(6, 12, .Light)
+    narrow.set_find_query("needle")
+    let narrow_scene = ui.Scene.open<u8>(256, 120.0, 140.0)
+    defer narrow_scene.close()
+    narrow_scene.prefer(.Instant)
+    let narrow_shell = ui.Window.headless(.Light)
+    let _ = narrow_scene.step_with(RntApp { pane: move narrow }, mut narrow_shell, text, rnt_app_draw)
+    let .Some(narrow_pill) = narrow_scene.rect_of(pill_id) else { assert false; return }
+    assert narrow_pill.x >= 0.0 && narrow_pill.right() <= 120.0
+
+    // A long query truncates on one line at the width cap instead of wrapping or hiding the counter.
+    let long = PaneState.new(6, 100, .Dark)
+    long.set_find_query("a long query that would otherwise stretch the pill across the whole pane")
+    let long_scene = ui.Scene.open<u8>(256, 860.0, 140.0)
+    defer long_scene.close()
+    long_scene.prefer(.Instant)
+    let long_shell = ui.Window.headless(.Dark)
+    let _ = long_scene.step_with(RntApp { pane: move long }, mut long_shell, text, rnt_app_draw)
+    let .Some(long_pill) = long_scene.rect_of(pill_id) else { assert false; return }
+    let .Some(long_query) = long_scene.rect_of(pill_id.child("q")) else { assert false; return }
+    let .Some(long_counter) = long_scene.rect_of(pill_id.child("cnt")) else { assert false; return }
+    assert long_pill.w == FIND_PILL_MAX_WIDTH_PT
+    assert long_query.h < FIND_PILL_HEIGHT_PT && long_query.right() <= long_counter.x
+    assert long_counter.right() <= long_pill.right()
+}
+
+@derive(Copy, Eq)
+priv enum PaneFocus { Focused, Unfocused }
+
+/// Presented SafePaste card rect and frosted-quad count for a pane `width` points wide.
+priv fn paste_card_layout(kind: ThemeKind, cols: u64, width: f32, focus: PaneFocus) -> (ui.Rect, u64) {
+    let pane = PaneState.new(10, cols, kind)
+    let actions = Vec.new<PaneAction>()
+    pane.handle_input(.Paste("a\nb\nc"), 10, mut actions)
+    pane.focused = focus is .Focused
+    let scene = ui.Scene.open<u8>(256, width, 240.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(RntApp { pane: move pane }, mut shell, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    let card_id = ui.key("term_root").child("term_paste_backdrop").child("term_paste_card")
+    let card = scene.rect_of(card_id) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    (card, count_frosted_quads(shell))
+}
+
+test "SafePaste card fits narrow panes, caps its width on wide ones, and frosts only when focused" {
+    for kind in [ThemeKind.Dark, ThemeKind.Light] {
+        let (narrow, narrow_frosted) = paste_card_layout(kind, 24, 240.0, .Focused)
+        assert narrow.x == 12.0 && narrow.w == 216.0
+        assert narrow_frosted == 1
+
+        let (wide, wide_frosted) = paste_card_layout(kind, 80, 700.0, .Unfocused)
+        assert wide.x == 160.0 && wide.w == PASTE_CARD_MAX_WIDTH_PT
+        assert wide_frosted == 0
+    }
+}

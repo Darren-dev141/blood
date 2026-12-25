@@ -2427,30 +2427,108 @@ priv fn emit_scrollbar<Msg>(mut v: ui.View<Msg>, state: PaneState, padding_y: f3
     }
 }
 
-priv const OVERLAY_PILL_BORDER_PT: f32 = 1.0
+/// Fill opacity for overlays that skip frost, dense enough to keep terminal text from reading through.
+priv const OVERLAY_SOLID_ALPHA: f32 = 0.94
+/// Hairline strength around light overlays. Black blends weakly in linear light, so a lower alpha
+/// disappears into the overlay's own shadow.
+priv const OVERLAY_LIGHT_BORDER_ALPHA: f32 = 0.26
+priv const OVERLAY_PILL_BORDER_PT: f32 = 0.5
+priv const FIND_PILL_HEIGHT_PT: f32 = 36.0
+priv const FIND_PILL_MARGIN_PT: f32 = 8.0
+priv const FIND_PILL_MIN_WIDTH_PT: f32 = 240.0
+priv const FIND_PILL_MAX_WIDTH_PT: f32 = 440.0
+priv const PASTE_CARD_MARGIN_PT: f32 = 12.0
+priv const PASTE_CARD_MAX_WIDTH_PT: f32 = 380.0
 priv const LINK_PREVIEW_FONT_PT: f32 = 11.0
+priv const LINK_PREVIEW_HEIGHT_PT: f32 = 24.0
 priv const LINK_PREVIEW_MARGIN_PT: f32 = 8.0
-priv const LINK_PREVIEW_PADDING_X_PT: f32 = 8.0
-priv const LINK_PREVIEW_PADDING_Y_PT: f32 = 4.0
+priv const LINK_PREVIEW_PADDING_X_PT: f32 = 11.0
 priv const LINK_PREVIEW_MIN_CELLS: u64 = 8
 priv const LINK_PREVIEW_MAX_CELLS: u64 = 96
 
+priv fn srgb_appearance(ground: Srgb) -> ui.tokens.Theme {
+    if th_luminance(ground) < 0.20 { .Dark } else { .Light }
+}
+
+@derive(Copy, Eq)
+priv enum FrostMode { Frosted, Solid }
+
+/// The Mac host frosts at most 8 overlay quads per frame, so overlays that can stay open in many
+/// splits frost only in the focused pane.
+priv fn pane_frost(state: PaneState) -> FrostMode {
+    if state.focused { .Frosted } else { .Solid }
+}
+
+/// Converts a perceived dim strength into the veil alpha that produces it under linear-light
+/// compositing, where a raw alpha barely dims light text on dark grounds and washes out dark text
+/// on light ones.
+priv fn perceptual_dim_alpha(alpha: f32, appearance: ui.tokens.Theme) -> f32 {
+    if !std.f32.is_finite(alpha) || alpha <= 0.0 {
+        return 0.0
+    }
+    let strength = std.f32.min(alpha, 1.0)
+    match appearance {
+        .Dark => 1.0 - std.f32.pow(1.0 - strength, 2.2),
+        .Light => std.f32.pow(strength, 1.35),
+    }
+}
+
+/// Neutral panel tint shared by the in-pane overlays, pulled slightly toward the theme ground.
+priv fn overlay_panel_fill(ground: Srgb, appearance: ui.tokens.Theme, alpha: f32) -> ui.Color {
+    let tint = srgb_to_ui(ground, 1.0)
+    let panel = match appearance {
+        .Dark => ui.Color.over_srgb(ui.Color.from_rgb(0x1A1B20, 1.0), tint, 0.25),
+        .Light => ui.Color.over_srgb(ui.Color.from_rgb(0xFAFAFC, 1.0), tint, 0.15),
+    }
+    panel.with_alpha(alpha)
+}
+
+/// Theme ink mixed `strength` of the way from ground to foreground in encoded sRGB, so secondary
+/// overlay text keeps the same visual weight on dark and light themes.
+priv fn overlay_ink(theme: Theme, strength: f32) -> ui.Color {
+    ui.Color.over_srgb(srgb_to_ui(theme.bg, 1.0), srgb_to_ui(theme.fg, 1.0), strength)
+}
+
+/// Capsule surface for in-pane pills: lit glass on dark themes, a hairline and soft shadow on light
+/// ones. `frosted_alpha` applies only under `.Frosted`; solid pills use `OVERLAY_SOLID_ALPHA`.
 priv fn overlay_pill_style<Msg>(
     mut v: ui.View<Msg>,
     theme: Theme,
     padding: ui.Insets,
-    border_alpha: f32,
-    radius: f32,
+    frosted_alpha: f32,
+    frost: FrostMode,
 ) -> ui.StyleId {
-    v.style(ui.Style {
+    let appearance = srgb_appearance(theme.bg)
+    let fill_alpha = if frost is .Frosted { frosted_alpha } else { OVERLAY_SOLID_ALPHA }
+    let base = ui.Style {
         pad: padding,
-        bg: .Some(srgb_to_ui(theme.bg, 0.94)),
-        border: .Some(srgb_to_ui(theme.fg, border_alpha)),
-        radius,
-        border_w: OVERLAY_PILL_BORDER_PT,
+        bg: .Some(overlay_panel_fill(theme.bg, appearance, fill_alpha)),
+        corners: .Capsule,
+        clip_children: true,
         overlay: true,
         blocks_input: false,
-    })
+        frost: if frost is .Frosted { 1.0 } else { 0.0 },
+    }
+    let pill = if appearance is .Dark {
+        ui.Style {
+            border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.14)),
+            glass: .Pill,
+            glass_rim: .Some(ui.GlassRim {
+                width: 0.7, glow_spread: 8.0, glow: 0.024, sheen: 0.0, corner: 0.0, wash: 0.012,
+            }),
+            ..base
+        }
+    } else {
+        ui.Style {
+            border: .Some(ui.Color.srgb(0u8, 0u8, 0u8, OVERLAY_LIGHT_BORDER_ALPHA)),
+            border_w: OVERLAY_PILL_BORDER_PT,
+            shadow_blur: 14.0,
+            shadow_dy: 4.0,
+            shadow_alpha: 0.18,
+            ..base
+        }
+    }
+    v.style(pill)
 }
 
 /// Computes the cell budget for the 11 pt mono link-preview pill from the pane's rendered grid
@@ -2498,19 +2576,200 @@ priv fn emit_link_preview<Msg>(
             style: overlay_pill_style(
                 mut v,
                 state.snap_theme,
-                ui.Insets.xy(LINK_PREVIEW_PADDING_X_PT, LINK_PREVIEW_PADDING_Y_PT),
-                0.20,
-                6.0,
+                ui.Insets.xy(LINK_PREVIEW_PADDING_X_PT, 0.0),
+                0.86,
+                .Frosted,
             ),
             w: .Hug,
-            h: .Hug,
+            h: .Fixed { pt: LINK_PREVIEW_HEIGHT_PT },
             align: .Center,
         }) { v =>
             let text_style = v.style(ui.Style {
                 color: .Some(srgb_to_ui(state.snap_theme.fg, 0.88)),
                 font: ui.Font { scale: 1.0, face: state.mono_face, size_pt: LINK_PREVIEW_FONT_PT, explicit_face: true },
+                text_trim: .Cap,
             })
             v.text("label", label, text_style)
+        }
+    }
+}
+
+/// Decorative magnifier leading the Find pill, drawn as text on hosts without a symbols atlas.
+priv fn emit_find_icon<Msg>(mut v: ui.View<Msg>, ink: ui.Color) {
+    if std.os.target() is .MacOs {
+        v.icon_styled("icon", "magnifyingglass", ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec {
+            weight: 1u8, pt_size: 13.0, overlay: true,
+        }, v.style(ui.Style { color: .Some(ink) }))
+    } else {
+        v.text_box("icon", "⌕", .Fixed { pt: 16.0 }, .Fixed { pt: 16.0 }, v.style(ui.Style {
+            color: .Some(ink),
+            font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center),
+            text_trim: .Cap,
+        }))
+    }
+    v.decorative()
+}
+
+/// Draws the top-right Find pill: magnifier, query (or placeholder), and a right-aligned counter.
+/// Long queries truncate at the pill's width cap, and the minimum width yields to narrow panes.
+priv fn emit_find_pill<Msg>(mut v: ui.View<Msg>, state: PaneState, fb: FindBar, pane_width: f32) {
+    v.col("term_find_wrap", ui.Box {
+        style: v.style(ui.Style {
+            pad: ui.Insets { left: FIND_PILL_MARGIN_PT, top: FIND_PILL_MARGIN_PT, right: FIND_PILL_MARGIN_PT, bottom: 0.0 },
+        }),
+        w: .Fill,
+        h: .Hug,
+        align: .End,
+    }) { mut v =>
+        let available_width = std.f32.max(0.0, pane_width - FIND_PILL_MARGIN_PT * 2.0)
+        v.row("term_find_pill", ui.Box {
+            style: overlay_pill_style(mut v, state.snap_theme, ui.Insets.xy(14.0, 0.0), 0.84, pane_frost(state)),
+            w: .Hug,
+            h: .Fixed { pt: FIND_PILL_HEIGHT_PT },
+            min_w: std.f32.min(FIND_PILL_MIN_WIDTH_PT, available_width),
+            max_w: FIND_PILL_MAX_WIDTH_PT,
+            gap: 8.0,
+            align: .Center,
+        }) { mut v =>
+            v.describe(0u8, a11y_find_desc(fb))
+            let quiet_ink = overlay_ink(state.snap_theme, 0.72)
+            emit_find_icon(mut v, quiet_ink)
+            let query_font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+            if fb.query.is_empty() {
+                v.text("q", "Find...", v.style(ui.Style {
+                    color: .Some(overlay_ink(state.snap_theme, 0.58)),
+                    font: query_font,
+                    text_trim: .Cap,
+                }))
+            } else if fb.all_selected {
+                let (sel_bg, sel_alpha): (Srgb, f32) = rn_selection_paint(state)
+                let chip_bg = ui.Color.over_srgb(
+                    srgb_to_ui(state.snap_theme.bg, 1.0),
+                    srgb_to_ui(sel_bg, 1.0),
+                    sel_alpha,
+                )
+                let chip_box_st = v.style(ui.Style {
+                    bg: .Some(chip_bg),
+                    radius: 5.0,
+                    pad: ui.Insets.xy(4.0, 1.0),
+                    overlay: true,
+                    blocks_input: false,
+                })
+                let chip_fg_st = v.style(ui.Style {
+                    color: .Some(srgb_to_ui(state.selection_fg_override ?? state.snap_theme.fg, 1.0)),
+                    font: query_font,
+                    text_trim: .Cap,
+                })
+                v.row("term_find_sel", ui.Box { style: chip_box_st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                    v.text("q", fb.query, chip_fg_st)
+                }
+            } else {
+                v.text("q", fb.query, v.style(ui.Style {
+                    color: .Some(srgb_to_ui(state.snap_theme.fg, 1.0)),
+                    font: query_font,
+                    text_trim: .Cap,
+                }))
+            }
+            v.spacer("push", .Fill, .Hug)
+            v.text("cnt", rn_format_find_counter(fb), v.style(ui.Style {
+                color: .Some(quiet_ink),
+                font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO),
+                text_trim: .Cap,
+            }))
+        }
+    }
+}
+
+/// Draws the modal paste confirmation centered over a scrim. The card fills narrow panes inside its
+/// margin and caps its width on wide ones.
+priv fn emit_safe_paste<Msg>(mut v: ui.View<Msg>, state: PaneState, prompt: SafePastePrompt) {
+    let appearance = srgb_appearance(state.snap_theme.bg)
+    let frost = pane_frost(state)
+    v.col("term_paste_backdrop", ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, if appearance is .Dark { 0.24 } else { 0.14 })),
+            pad: ui.Insets.all(PASTE_CARD_MARGIN_PT),
+            overlay: true,
+        }),
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        justify: .Center,
+    }) { mut v =>
+        let fill_alpha: f32 = match frost {
+            .Frosted => if appearance is .Dark { 0.80 } else { 0.82 },
+            .Solid => OVERLAY_SOLID_ALPHA,
+        }
+        let base = ui.Style {
+            pad: ui.Insets.all(20.0),
+            bg: .Some(overlay_panel_fill(state.snap_theme.bg, appearance, fill_alpha)),
+            corners: .Squircle,
+            radius: 24.0,
+            overlay: true,
+            frost: if frost is .Frosted { 1.0 } else { 0.0 },
+        }
+        let card = if appearance is .Dark {
+            ui.Style {
+                border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.13)),
+                glass: .Surface,
+                glass_rim: .Some(ui.GlassRim {
+                    width: 0.75, glow_spread: 14.0, glow: 0.026, sheen: 0.50, corner: 0.35, wash: 0.010,
+                }),
+                ..base
+            }
+        } else {
+            ui.Style {
+                border: .Some(ui.Color.srgb(0u8, 0u8, 0u8, OVERLAY_LIGHT_BORDER_ALPHA)),
+                border_w: 0.5,
+                shadow_blur: 32.0,
+                shadow_dy: 12.0,
+                shadow_alpha: 0.20,
+                ..base
+            }
+        }
+        v.col("term_paste_card", ui.Box {
+            style: v.style(card),
+            w: .Fill,
+            max_w: PASTE_CARD_MAX_WIDTH_PT,
+            h: .Hug,
+            gap: 12.0,
+        }) { mut v =>
+            v.describe_dialog()
+            v.describe(0u8, a11y_paste_desc(prompt))
+            v.text("title", "Confirm paste?", v.style(ui.Style {
+                color: .Some(srgb_to_ui(state.snap_theme.fg, 1.0)),
+                font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD),
+            }))
+            let recess = ui.Color.over_srgb(
+                srgb_to_ui(state.snap_theme.bg, 1.0),
+                ui.Color.srgb(0u8, 0u8, 0u8, 1.0),
+                if appearance is .Dark { 0.28 } else { 0.06 },
+            )
+            v.col("well", ui.Box {
+                style: v.style(ui.Style {
+                    pad: ui.Insets.xy(12.0, 9.0),
+                    bg: .Some(recess.with_alpha(0.70)),
+                    border: .Some(if appearance is .Dark {
+                        ui.Color.srgb(255u8, 255u8, 255u8, 0.018)
+                    } else {
+                        ui.Color.srgb(0u8, 0u8, 0u8, 0.09)
+                    }),
+                    border_w: 0.5,
+                    corners: .Squircle,
+                    radius: 10.0,
+                }),
+                w: .Fill,
+                h: .Hug,
+            }) { mut v =>
+                v.text("detail", rn_format_paste_detail(prompt), v.style(ui.Style {
+                    color: .Some(overlay_ink(state.snap_theme, 0.88)),
+                    font: ui.Font.sized(12.0, state.mono_face),
+                }))
+            }
+            v.text("hint", "Press Enter to paste, Esc to cancel.", v.style(ui.Style {
+                color: .Some(overlay_ink(state.snap_theme, 0.72)),
+                font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+            }))
         }
     }
 }
@@ -2632,7 +2891,7 @@ pub fn view_pane<Msg>(state: PaneState, mut v: ui.View<Msg>) {
         // Unfocused-split dim veil (rendered over grid/images/scrollbar, beneath overlays).
         if dim_alpha > 0.0 {
             let dim_st: ui.StyleId = v.style(ui.Style {
-                bg: .Some(srgb_to_ui(base_bg, dim_alpha)),
+                bg: .Some(srgb_to_ui(base_bg, perceptual_dim_alpha(dim_alpha, srgb_appearance(base_bg)))),
             })
             v.col("term_dim", ui.Box.fill().with_style(dim_st)) { mut v =>
                 v.decorative()
@@ -2645,124 +2904,8 @@ pub fn view_pane<Msg>(state: PaneState, mut v: ui.View<Msg>) {
         }
         match state.overlay {
             .None => {}
-            .Find(fb) => {
-                v.col("term_find_wrap", ui.Box {
-                    style: v.style(ui.Style {
-                        pad: ui.Insets { left: 12.0, top: 10.0, right: 14.0, bottom: 0.0 },
-                    }),
-                    w: .Fill,
-                    h: .Hug,
-                    align: ui.Align.End,
-                }) { mut v =>
-                    let pill_st = overlay_pill_style(mut v, state.snap_theme, ui.Insets.xy(12.0, 7.0), 0.22, 8.0)
-                    v.row("term_find_pill", ui.Box {
-                        style: pill_st,
-                        w: .Hug,
-                        h: .Hug,
-                        gap: 10.0,
-                        align: ui.Align.Center,
-                    }) { mut v =>
-                        v.describe(0u8, a11y_find_desc(fb))
-                        let label_font: ui.Font = ui.Font { scale: 1.0, face: state.mono_face, size_pt: 12.0, explicit_face: true }
-                        if fb.query.len() == 0u64 {
-                            let query_st: ui.StyleId = v.style(ui.Style {
-                                color: .Some(srgb_to_ui(state.snap_theme.fg, 0.55)),
-                                font: label_font,
-                            })
-                            v.text("q", "Find...", query_st)
-                        } else if fb.all_selected {
-                            let (sel_bg, sel_alpha): (Srgb, f32) = rn_selection_paint(state)
-                            let chip_bg: ui.Color = ui.Color.over_srgb(
-                                srgb_to_ui(state.snap_theme.bg, 1.0),
-                                srgb_to_ui(sel_bg, 1.0),
-                                sel_alpha,
-                            )
-                            let chip_fg: Srgb = state.selection_fg_override ?? state.snap_theme.fg
-                            let prefix_st: ui.StyleId = v.style(ui.Style {
-                                color: .Some(srgb_to_ui(state.snap_theme.fg, 1.0)),
-                                font: label_font,
-                            })
-                            let chip_box_st: ui.StyleId = v.style(ui.Style {
-                                bg: .Some(chip_bg),
-                                radius: 3.0,
-                                pad: ui.Insets.xy(2.0, 0.0),
-                                overlay: true,
-                                blocks_input: false,
-                            })
-                            let chip_fg_st: ui.StyleId = v.style(ui.Style {
-                                color: .Some(srgb_to_ui(chip_fg, 1.0)),
-                                font: label_font,
-                            })
-                            v.row("q_sel_row", ui.Box { w: .Hug, h: .Hug, gap: 0.0, align: ui.Align.Center }) { mut v =>
-                                v.text("q_prefix", "Find: ", prefix_st)
-                                v.row("term_find_sel", ui.Box { style: chip_box_st, w: .Hug, h: .Hug, align: ui.Align.Center }) { mut v =>
-                                    v.text("q", fb.query, chip_fg_st)
-                                }
-                            }
-                        } else {
-                            let query_st: ui.StyleId = v.style(ui.Style {
-                                color: .Some(srgb_to_ui(state.snap_theme.fg, 1.0)),
-                                font: label_font,
-                            })
-                            v.text("q", std.text.concat("Find: ", fb.query), query_st)
-                        }
-                        let cnt_st: ui.StyleId = v.style(ui.Style {
-                            color: .Some(srgb_to_ui(state.snap_theme.fg, 0.72)),
-                            font: label_font,
-                        })
-                        v.text("cnt", rn_format_find_counter(fb), cnt_st)
-                    }
-                }
-            }
-            .SafePaste(prompt) => {
-                let backdrop_st: ui.StyleId = v.style(ui.Style {
-                    bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.45)),
-                    overlay: true,
-                })
-                v.col("term_paste_backdrop", ui.Box {
-                    style: backdrop_st,
-                    w: .Fill,
-                    h: .Fill,
-                    align: ui.Align.Center,
-                    justify: ui.Justify.Center,
-                }) { mut v =>
-                    let card_st: ui.StyleId = v.style(ui.Style {
-                        pad: ui.Insets.all(18.0),
-                        bg: .Some(srgb_to_ui(state.snap_theme.bg, 0.98)),
-                        border: .Some(srgb_to_ui(state.snap_theme.fg, 0.25)),
-                        radius: 12.0,
-                        border_w: 1.0,
-                        overlay: true,
-                    })
-                    v.col("term_paste_card", ui.Box {
-                        style: card_st,
-                        w: .Fixed { pt: 400.0 },
-                        h: .Hug,
-                        gap: 8.0,
-                    }) { mut v =>
-                        v.describe_dialog()
-                        v.describe(0u8, a11y_paste_desc(prompt))
-                        let title_font: ui.Font = ui.Font { scale: 1.0, face: state.bold_face, size_pt: 14.0, explicit_face: true }
-                        let body_font: ui.Font = ui.Font { scale: 1.0, face: state.mono_face, size_pt: 12.0, explicit_face: true }
-                        let title_st: ui.StyleId = v.style(ui.Style {
-                            color: .Some(srgb_to_ui(state.snap_theme.fg, 1.0)),
-                            font: title_font,
-                        })
-                        v.text("title", "Confirm paste?", title_st)
-                        let detail_st: ui.StyleId = v.style(ui.Style {
-                            color: .Some(srgb_to_ui(state.snap_theme.fg, 0.85)),
-                            font: body_font,
-                        })
-                        v.text("detail", rn_format_paste_detail(prompt), detail_st)
-                        let hint_st: ui.StyleId = v.style(ui.Style {
-                            color: .Some(srgb_to_ui(state.snap_theme.fg, 0.65)),
-                            font: body_font,
-                        })
-                        v.text("hint", "Press Enter to paste, Esc to cancel.", hint_st)
-                    }
-                }
-            }
+            .Find(fb) => emit_find_pill(mut v, state, fb, grid_w + pad_x * 2.0),
+            .SafePaste(prompt) => emit_safe_paste(mut v, state, prompt),
         }
-
     }
 }
