@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "compiler": "blood 0.0.22",
-  "git_head": "pending-commit",
+  "git_head": "d126fa217187510479cca326abbfed6c31d07f4c",
   "backend": "cpu-reference + gpu.Gpu.Sim (no hardware GPU; wgpu-native not linked in this harness)",
   "gpu_parity_cli": "unsupported: blood 0.0.22 has no --gpu-parity flag",
   "trap_mask_symbol": "absent: v0.0.22 has no __trap_mask; finite-pixel scan used instead",

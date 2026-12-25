@@ -2,6 +2,7 @@
 
 Compiler used: `blood 0.0.22 (#22a8a91f, store vintage #97d9c993)`.
 Checkout at the start of this work: `4da83b48bc023f9685db230cc05a2ab8d3400845`.
+Implementation commit recorded in the receipt: `d126fa217187510479cca326abbfed6c31d07f4c`.
 
 These are observed holes in this tree, not guessed language differences.
 
